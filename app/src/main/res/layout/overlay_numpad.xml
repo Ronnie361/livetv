@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/numPadRoot"
+    android:layout_width="290dp"
+    android:layout_height="wrap_content"
+    android:layout_gravity="end|center_vertical"
+    android:layout_marginEnd="36dp"
+    android:background="@drawable/bg_glass_card"
+    android:clickable="true"
+    android:elevation="12dp"
+    android:focusable="false"
+    android:orientation="vertical"
+    android:padding="16dp">
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="6dp"
+        android:fontFamily="@font/google_sans"
+        android:text="JUMP TO CHANNEL"
+        android:textColor="#80FFFFFF"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/numPadDisplay"
+        android:layout_width="match_parent"
+        android:layout_height="44dp"
+        android:background="@drawable/bg_banner_pill"
+        android:fontFamily="@font/google_sans"
+        android:gravity="center"
+        android:text="Enter #"
+        android:textColor="#FFFFFF"
+        android:textSize="20sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/numPadPreview"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:layout_marginBottom="8dp"
+        android:ellipsize="end"
+        android:fontFamily="@font/google_sans"
+        android:gravity="center"
+        android:maxLines="1"
+        android:minHeight="16dp"
+        android:textColor="#CCFFFFFF"
+        android:textSize="12sp" />
+
+    <GridLayout
+        android:id="@+id/numPadGrid"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:columnCount="3"
+        android:rowCount="4" />
+</LinearLayout>

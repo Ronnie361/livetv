@@ -1,0 +1,986 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootContainer"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/tv_bg">
+
+    <!-- Fullscreen / Portrait Top hardware video surface -->
+    <SurfaceView
+        android:id="@+id/playerSurface"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:focusable="false" />
+
+    <!-- Optional TextureView used only when Overlay Blur is enabled on Android 12+ -->
+    <TextureView
+        android:id="@+id/playerTexture"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:focusable="false"
+        android:visibility="gone" />
+
+    <!-- Opaque black screen shown while switching or when a stream fails (avoids frozen previous frame) -->
+    <LinearLayout
+        android:id="@+id/streamErrorOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#FF000000"
+        android:clickable="false"
+        android:focusable="false"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:padding="36dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/streamErrorTitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="@font/google_sans"
+            android:gravity="center"
+            android:textColor="#FFFFFFFF"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/streamErrorSubtitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:fontFamily="@font/google_sans"
+            android:gravity="center"
+            android:textColor="#B8FFFFFF"
+            android:textSize="14sp" />
+    </LinearLayout>
+
+    <!-- Live Closed Captions / Subtitles overlay (placed after banner so scrim never dims captions) -->
+
+    <!-- Phone Portrait Only: Single Fullscreen/Landscape button in upper video area -->
+    <ImageView
+        android:id="@+id/btnPortraitFullscreen"
+        android:layout_width="38dp"
+        android:layout_height="38dp"
+        android:layout_gravity="top|end"
+        android:background="@drawable/bg_banner_card"
+        android:clickable="true"
+        android:contentDescription="Switch to Fullscreen Landscape"
+        android:focusable="true"
+        android:padding="9dp"
+        android:src="@drawable/ic_fullscreen"
+        android:visibility="gone" />
+
+    <!-- Top-left short notification toast (e.g. uncached catch-up programme) -->
+    <TextView
+        android:id="@+id/topLeftToastBadge"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_marginStart="28dp"
+        android:layout_marginTop="24dp"
+        android:background="@drawable/bg_glass_card"
+        android:fontFamily="@font/google_sans"
+        android:paddingStart="16dp"
+        android:paddingTop="9dp"
+        android:paddingEnd="16dp"
+        android:paddingBottom="9dp"
+        android:textColor="#FFFFFF"
+        android:textSize="13.5sp"
+        android:visibility="gone" />
+
+    <!-- Subtle top-right indicators (Toast, Recording status, Direct Channel # entry) -->
+    <LinearLayout
+        android:id="@+id/topRightOsdContainer"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|end"
+        android:layout_marginTop="24dp"
+        android:layout_marginEnd="32dp"
+        android:gravity="end"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/digitOsd"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:background="@drawable/bg_glass_card"
+            android:fontFamily="@font/google_sans"
+            android:letterSpacing="0.06"
+            android:paddingStart="20dp"
+            android:paddingTop="10dp"
+            android:paddingEnd="20dp"
+            android:paddingBottom="10dp"
+            android:textColor="#FFFFFF"
+            android:textSize="22sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/recIndicator"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:background="#D9B71C1C"
+            android:fontFamily="@font/google_sans"
+            android:paddingStart="12dp"
+            android:paddingTop="5dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="5dp"
+            android:text="REC 00:00"
+            android:textColor="#FFFFFF"
+            android:textSize="13sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/toastBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="#CC0B0E13"
+            android:fontFamily="@font/google_sans"
+            android:paddingStart="16dp"
+            android:paddingTop="8dp"
+            android:paddingEnd="16dp"
+            android:paddingBottom="8dp"
+            android:textColor="@color/tv_text_primary"
+            android:textSize="14sp"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <!-- Centered Buffering Spinner -->
+    <ProgressBar
+        android:id="@+id/bufferingSpinner"
+        android:layout_width="42dp"
+        android:layout_height="42dp"
+        android:layout_gravity="center"
+        android:indeterminateTint="#FFFFFF"
+        android:visibility="gone" />
+
+    <!-- Phone Swipe Gesture OSD (Volume / Brightness) -->
+    <TextView
+        android:id="@+id/gestureOsd"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:background="#CC0B0E13"
+        android:fontFamily="@font/google_sans"
+        android:paddingStart="20dp"
+        android:paddingTop="10dp"
+        android:paddingEnd="20dp"
+        android:paddingBottom="10dp"
+        android:textColor="#FFFFFF"
+        android:textSize="16sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
+    <!-- Phone Portrait Only: Lower TV Guide / Categories / Channel List panel -->
+    <LinearLayout
+        android:id="@+id/portraitBrowserContainer"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_gravity="bottom"
+        android:background="#FF070A0E"
+        android:orientation="vertical"
+        android:paddingStart="16dp"
+        android:paddingTop="14dp"
+        android:paddingEnd="16dp"
+        android:paddingBottom="12dp"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingBottom="8dp">
+
+            <ImageView
+                android:id="@+id/portraitBackIcon"
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:layout_marginEnd="8dp"
+                android:clickable="true"
+                android:contentDescription="Back"
+                android:focusable="false"
+                android:padding="4dp"
+                android:src="@drawable/ic_back"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/portraitHeaderTitle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:fontFamily="@font/google_sans"
+                android:text="TV Guide"
+                android:textColor="#FFFFFF"
+                android:textSize="20sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/portraitSearchContainer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <EditText
+                android:id="@+id/portraitSearchEditText"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_channel_row"
+                android:fontFamily="@font/google_sans"
+                android:hint="Search channels..."
+                android:imeOptions="actionSearch"
+                android:inputType="text"
+                android:maxLines="1"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:textColor="#FFFFFF"
+                android:textColorHint="#80FFFFFF"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/portraitRecyclerView"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:clipToPadding="false"
+            android:focusable="false"
+            android:paddingBottom="12dp" />
+    </LinearLayout>
+
+    <!-- SCREEN 1 & 2: Left Translucent TV Guide / Select Language Overlay -->
+    <LinearLayout
+        android:id="@+id/leftMenuContainer"
+        android:layout_width="320dp"
+        android:layout_height="match_parent"
+        android:layout_gravity="start"
+        android:background="@drawable/bg_menu_scrim"
+        android:clickable="true"
+        android:focusable="false"
+        android:orientation="vertical"
+        android:paddingStart="24dp"
+        android:paddingTop="24dp"
+        android:paddingEnd="56dp"
+        android:paddingBottom="20dp"
+        android:visibility="visible">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <ImageView
+                android:id="@+id/menuBackIcon"
+                android:layout_width="22dp"
+                android:layout_height="22dp"
+                android:layout_marginEnd="6dp"
+                android:contentDescription="Back"
+                android:focusable="false"
+                android:src="@drawable/ic_back"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/menuHeaderTitle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:fontFamily="@font/google_sans"
+                android:text="TV Guide"
+                android:textColor="@color/tv_text_primary"
+                android:textSize="24sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/menuSubtitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="8dp"
+            android:fontFamily="@font/google_sans"
+            android:text="Select Language"
+            android:textColor="@color/tv_text_secondary"
+            android:textSize="14sp"
+            android:visibility="gone" />
+
+        <LinearLayout
+            android:id="@+id/searchBarContainer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:layout_marginBottom="8dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <EditText
+                android:id="@+id/searchEditText"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_channel_row"
+                android:fontFamily="@font/google_sans"
+                android:hint="Search channels..."
+                android:imeOptions="actionSearch"
+                android:inputType="text"
+                android:maxLines="1"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:textColor="#FFFFFF"
+                android:textColorHint="#80FFFFFF"
+                android:textSize="14sp" />
+
+            <ImageView
+                android:id="@+id/btnVoiceSearch"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/bg_banner_pill"
+                android:clickable="true"
+                android:contentDescription="Voice Search"
+                android:focusable="true"
+                android:padding="10dp"
+                android:src="@drawable/ic_mic" />
+        </LinearLayout>
+
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/menuRecyclerView"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_marginTop="10dp"
+            android:layout_weight="1"
+            android:clipToPadding="false"
+            android:descendantFocusability="afterDescendants"
+            android:focusable="false"
+            android:paddingBottom="16dp" />
+    </LinearLayout>
+
+    <!-- SCREEN 3: Bottom Timeline EPG Channel Chooser (matches JioTV grid style) -->
+    <LinearLayout
+        android:id="@+id/channelListContainer"
+        android:layout_width="match_parent"
+        android:layout_height="332dp"
+        android:layout_gravity="bottom"
+        android:background="@drawable/bg_bottom_scrim"
+        android:clickable="true"
+        android:focusable="false"
+        android:orientation="vertical"
+        android:paddingStart="32dp"
+        android:paddingTop="56dp"
+        android:paddingEnd="32dp"
+        android:paddingBottom="18dp"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingBottom="8dp">
+
+            <ImageView
+                android:id="@+id/channelListBackIcon"
+                android:layout_width="26dp"
+                android:layout_height="26dp"
+                android:layout_marginEnd="8dp"
+                android:background="@drawable/bg_focus_pill"
+                android:clickable="true"
+                android:contentDescription="Back"
+                android:focusable="false"
+                android:padding="4dp"
+                android:src="@drawable/ic_back" />
+
+            <TextView
+                android:id="@+id/channelListHeader"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:fontFamily="@font/google_sans"
+                android:text="Kids"
+                android:textColor="#FFFFFF"
+                android:textSize="21sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/channelListClock"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:fontFamily="@font/google_sans"
+                android:text="Fri 25 Dec, 11:00 AM"
+                android:textColor="#E6FFFFFF"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <!-- Timeline Time Ruler -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="22dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/epgGridDayLabel"
+                android:layout_width="176dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="10dp"
+                android:fontFamily="@font/google_sans"
+                android:paddingStart="6dp"
+                android:text="Today"
+                android:textColor="#CCFFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <LinearLayout
+                android:id="@+id/epgGridTimeRuler"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:gravity="center_vertical"
+                android:orientation="horizontal" />
+        </LinearLayout>
+
+        <!-- Timeline Grid + Vertical Live NOW indicator overlay -->
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_marginTop="4dp"
+            android:layout_weight="1">
+
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/channelRecyclerView"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:clipToPadding="false"
+                android:defaultFocusHighlightEnabled="false"
+                android:descendantFocusability="afterDescendants"
+                android:focusable="true" />
+
+            <FrameLayout
+                android:id="@+id/epgNowLineHost"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_marginStart="186dp"
+                android:clickable="false"
+                android:focusable="false">
+
+                <View
+                    android:id="@+id/epgNowLine"
+                    android:layout_width="2dp"
+                    android:layout_height="match_parent"
+                    android:background="#CCF1F5F9" />
+            </FrameLayout>
+        </FrameLayout>
+    </LinearLayout>
+
+    <!-- SCREEN 4: Bottom Channel Banner (exact JioTV layout: Row 1 pills above, Row 2 logo left + title/clock & EPG right) -->
+    <LinearLayout
+        android:id="@+id/bannerContainer"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:background="@drawable/bg_bottom_scrim"
+        android:clickable="true"
+        android:focusable="false"
+        android:orientation="vertical"
+        android:paddingStart="36dp"
+        android:paddingTop="76dp"
+        android:paddingEnd="36dp"
+        android:paddingBottom="22dp"
+        android:visibility="gone">
+
+        <!-- Row 1: Orderable Pill Action Bar positioned ABOVE the channel logo/title -->
+        <LinearLayout
+            android:id="@+id/bannerButtonRow"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="14dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:id="@+id/btnBannerGuide"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:layout_marginEnd="10dp"
+                android:clickable="true"
+                android:contentDescription="TV Guide"
+                android:defaultFocusHighlightEnabled="false"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:nextFocusDown="@+id/epgFocusHost"
+                android:orientation="horizontal"
+                android:paddingStart="15dp"
+                android:paddingEnd="15dp">
+
+                <ImageView
+                    android:id="@+id/btnBannerGuideIcon"
+                    android:layout_width="16dp"
+                    android:layout_height="16dp"
+                    android:layout_marginEnd="7dp"
+                    android:contentDescription="@null"
+                    android:duplicateParentState="true"
+                    android:src="@drawable/ic_menu_lines" />
+
+                <TextView
+                    android:id="@+id/btnBannerGuideText"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:duplicateParentState="true"
+                    android:fontFamily="@font/google_sans"
+                    android:text="TV Guide"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
+            <ImageView
+                android:id="@+id/btnBannerAudio"
+                android:layout_width="40dp"
+                android:layout_height="36dp"
+                android:layout_marginEnd="10dp"
+                android:clickable="true"
+                android:contentDescription="Audio Language"
+                android:defaultFocusHighlightEnabled="false"
+                android:focusable="true"
+                android:nextFocusDown="@+id/epgFocusHost"
+                android:padding="9dp"
+                android:src="@drawable/ic_language" />
+
+            <ImageView
+                android:id="@+id/btnBannerCaptions"
+                android:layout_width="40dp"
+                android:layout_height="36dp"
+                android:layout_marginEnd="10dp"
+                android:clickable="true"
+                android:contentDescription="Captions"
+                android:defaultFocusHighlightEnabled="false"
+                android:focusable="true"
+                android:nextFocusDown="@+id/epgFocusHost"
+                android:padding="9dp"
+                android:src="@drawable/ic_captions" />
+
+            <ImageView
+                android:id="@+id/btnBannerNumPad"
+                android:layout_width="40dp"
+                android:layout_height="36dp"
+                android:layout_marginEnd="10dp"
+                android:clickable="true"
+                android:contentDescription="Channel Number Pad"
+                android:defaultFocusHighlightEnabled="false"
+                android:focusable="true"
+                android:nextFocusDown="@+id/epgFocusHost"
+                android:padding="9dp"
+                android:src="@drawable/ic_numpad" />
+
+            <ImageView
+                android:id="@+id/btnBannerFav"
+                android:layout_width="40dp"
+                android:layout_height="36dp"
+                android:layout_marginEnd="10dp"
+                android:clickable="true"
+                android:contentDescription="Favourite"
+                android:defaultFocusHighlightEnabled="false"
+                android:focusable="true"
+                android:nextFocusDown="@+id/epgFocusHost"
+                android:padding="9dp"
+                android:src="@drawable/ic_heart_outline" />
+
+            <ImageView
+                android:id="@+id/btnBannerRecord"
+                android:layout_width="40dp"
+                android:layout_height="36dp"
+                android:layout_marginEnd="10dp"
+                android:clickable="true"
+                android:contentDescription="Record"
+                android:defaultFocusHighlightEnabled="false"
+                android:focusable="true"
+                android:nextFocusDown="@+id/epgFocusHost"
+                android:padding="9dp"
+                android:src="@drawable/ic_record" />
+
+            <ImageView
+                android:id="@+id/btnBannerInfo"
+                android:layout_width="40dp"
+                android:layout_height="36dp"
+                android:layout_marginEnd="10dp"
+                android:clickable="true"
+                android:contentDescription="Channel Info"
+                android:defaultFocusHighlightEnabled="false"
+                android:focusable="true"
+                android:nextFocusDown="@+id/epgFocusHost"
+                android:padding="9dp"
+                android:src="@drawable/ic_info"
+                android:visibility="gone" />
+
+            <ImageView
+                android:id="@+id/btnBannerSources"
+                android:layout_width="40dp"
+                android:layout_height="36dp"
+                android:layout_marginEnd="10dp"
+                android:clickable="true"
+                android:contentDescription="Switch Source"
+                android:defaultFocusHighlightEnabled="false"
+                android:focusable="true"
+                android:nextFocusDown="@+id/epgFocusHost"
+                android:padding="9dp"
+                android:src="@drawable/ic_sources"
+                android:visibility="gone" />
+
+            <ImageView
+                android:id="@+id/btnBannerQuality"
+                android:layout_width="40dp"
+                android:layout_height="36dp"
+                android:layout_marginEnd="10dp"
+                android:clickable="true"
+                android:contentDescription="Video Quality"
+                android:defaultFocusHighlightEnabled="false"
+                android:focusable="true"
+                android:nextFocusDown="@+id/epgFocusHost"
+                android:padding="9dp"
+                android:src="@drawable/ic_quality"
+                android:visibility="gone" />
+
+            <ImageView
+                android:id="@+id/btnBannerPip"
+                android:layout_width="40dp"
+                android:layout_height="36dp"
+                android:layout_marginEnd="10dp"
+                android:clickable="true"
+                android:contentDescription="Picture-in-Picture"
+                android:defaultFocusHighlightEnabled="false"
+                android:focusable="true"
+                android:nextFocusDown="@+id/epgFocusHost"
+                android:padding="9dp"
+                android:src="@drawable/ic_pip"
+                android:visibility="gone" />
+
+            <!-- LIVE pill shown ONLY while playing a past catch-up programme -->
+            <TextView
+                android:id="@+id/btnBannerLive"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:clickable="true"
+                android:contentDescription="Back to Live"
+                android:defaultFocusHighlightEnabled="false"
+                android:focusable="true"
+                android:fontFamily="@font/google_sans"
+                android:gravity="center"
+                android:minWidth="68dp"
+                android:nextFocusDown="@+id/epgFocusHost"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:text="LIVE"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+        </LinearLayout>
+
+        <!-- Catch-up SeekBar: visible ONLY during replay playback, between pills and logo/title row -->
+        <LinearLayout
+            android:id="@+id/catchupSeekRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="10dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/catchupElapsedText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:fontFamily="@font/google_sans"
+                android:minWidth="46dp"
+                android:text="00:00"
+                android:textColor="#E6FFFFFF"
+                android:textSize="12.5sp"
+                android:textStyle="bold" />
+
+            <SeekBar
+                android:id="@+id/catchupSeekBar"
+                android:layout_width="0dp"
+                android:layout_height="28dp"
+                android:layout_marginStart="8dp"
+                android:layout_marginEnd="8dp"
+                android:layout_weight="1"
+                android:defaultFocusHighlightEnabled="false"
+                android:focusable="true"
+                android:max="1000"
+                android:nextFocusUp="@+id/btnBannerGuide"
+                android:nextFocusDown="@+id/epgFocusHost"
+                android:progress="0"
+                android:progressBackgroundTint="#55FFFFFF" />
+
+            <TextView
+                android:id="@+id/catchupDurationText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:fontFamily="@font/google_sans"
+                android:gravity="end"
+                android:minWidth="46dp"
+                android:text="00:00"
+                android:textColor="#CCFFFFFF"
+                android:textSize="12.5sp" />
+        </LinearLayout>
+
+        <!-- Row 2: Logo on left, (< Number Name > + Clock) on top-right, 2-row EPG below it -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="top"
+            android:orientation="horizontal">
+
+            <FrameLayout
+                android:layout_width="136dp"
+                android:layout_height="76dp"
+                android:layout_marginTop="4dp"
+                android:layout_marginEnd="18dp"
+                android:background="@drawable/bg_banner_thumb_frame"
+                android:padding="2dp">
+
+                <ImageView
+                    android:id="@+id/bannerThumb"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/bg_thumb_placeholder"
+                    android:clipToOutline="true"
+                    android:contentDescription="Channel Poster"
+                    android:scaleType="centerCrop" />
+            </FrameLayout>
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <!-- Title row: < num. Channel Name > + right-aligned Clock -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="6dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <ImageView
+                        android:id="@+id/btnBannerPrevChannel"
+                        android:layout_width="28dp"
+                        android:layout_height="28dp"
+                        android:layout_marginEnd="6dp"
+                        android:clickable="true"
+                        android:contentDescription="Previous Channel"
+                        android:defaultFocusHighlightEnabled="false"
+                        android:focusable="true"
+                        android:nextFocusUp="@+id/btnBannerGuide"
+                        android:nextFocusDown="@+id/epgFocusHost"
+                        android:padding="5dp"
+                        android:src="@drawable/ic_chevron_left" />
+
+                    <TextView
+                        android:id="@+id/bannerChannelTitle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:ellipsize="end"
+                        android:fontFamily="@font/google_sans"
+                        android:maxLines="1"
+                        android:maxWidth="380dp"
+                        android:text="1. Channel Name"
+                        android:textColor="#FFFFFF"
+                        android:textSize="19sp"
+                        android:textStyle="bold" />
+
+                    <ImageView
+                        android:id="@+id/btnBannerNextChannel"
+                        android:layout_width="28dp"
+                        android:layout_height="28dp"
+                        android:layout_marginStart="6dp"
+                        android:clickable="true"
+                        android:contentDescription="Next Channel"
+                        android:defaultFocusHighlightEnabled="false"
+                        android:focusable="true"
+                        android:nextFocusUp="@+id/btnBannerGuide"
+                        android:nextFocusDown="@+id/epgFocusHost"
+                        android:padding="5dp"
+                        android:src="@drawable/ic_chevron_right" />
+
+                    <View
+                        android:layout_width="0dp"
+                        android:layout_height="1dp"
+                        android:layout_weight="1" />
+
+                    <TextView
+                        android:id="@+id/bannerClock"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="@font/google_sans"
+                        android:text="Fri 25 Dec, 11:00 AM"
+                        android:textColor="#E6FFFFFF"
+                        android:textSize="14sp" />
+                </LinearLayout>
+
+                <!-- Clean 2-row scrollable EPG (no REPLAY badge, no fuzz shadows, accent highlighted) -->
+                <LinearLayout
+                    android:id="@+id/epgFocusHost"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:clickable="true"
+                    android:defaultFocusHighlightEnabled="false"
+                    android:focusable="true"
+                    android:orientation="vertical">
+
+                    <LinearLayout
+                        android:id="@+id/epgSlot0"
+                        android:layout_width="match_parent"
+                        android:layout_height="38dp"
+                        android:clickable="true"
+                        android:focusable="false"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingStart="18dp"
+                        android:paddingEnd="18dp">
+
+                        <TextView
+                            android:id="@+id/epgSlot0Title"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:ellipsize="end"
+                            android:fontFamily="@font/google_sans"
+                            android:maxLines="1"
+                            android:text="No programme info"
+                            android:textColor="#FFFFFF"
+                            android:textSize="14.5sp" />
+
+                        <TextView
+                            android:id="@+id/epgSlot0Time"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="14dp"
+                            android:fontFamily="@font/google_sans"
+                            android:textColor="#CCFFFFFF"
+                            android:textSize="13sp" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:id="@+id/epgSlot1"
+                        android:layout_width="match_parent"
+                        android:layout_height="32dp"
+                        android:layout_marginTop="2dp"
+                        android:clickable="true"
+                        android:focusable="false"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingStart="18dp"
+                        android:paddingEnd="18dp">
+
+                        <TextView
+                            android:id="@+id/epgSlot1Title"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:ellipsize="end"
+                            android:fontFamily="@font/google_sans"
+                            android:maxLines="1"
+                            android:text=""
+                            android:textColor="#C8FFFFFF"
+                            android:textSize="13.5sp" />
+
+                        <TextView
+                            android:id="@+id/epgSlot1Time"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="14dp"
+                            android:fontFamily="@font/google_sans"
+                            android:textColor="#B8FFFFFF"
+                            android:textSize="12.5sp" />
+                    </LinearLayout>
+                </LinearLayout>
+            </LinearLayout>
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/bannerMetaLine"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <!-- Live Closed Captions / Subtitles overlay -->
+    <is.live.tv.ui.SubtitleOverlayView
+        android:id="@+id/captionView"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_marginStart="28dp"
+        android:layout_marginEnd="28dp"
+        android:layout_marginBottom="36dp"
+        android:visibility="gone" />
+
+    <!-- Quality / Audio Track Picker Modal -->
+    <LinearLayout
+        android:id="@+id/trackPickerContainer"
+        android:layout_width="320dp"
+        android:layout_height="wrap_content"
+        android:layout_gravity="end|bottom"
+        android:layout_marginEnd="36dp"
+        android:layout_marginBottom="36dp"
+        android:background="#EE0E131B"
+        android:clickable="true"
+        android:focusable="false"
+        android:orientation="vertical"
+        android:padding="18dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/trackPickerTitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="10dp"
+            android:fontFamily="@font/google_sans"
+            android:text="Video Quality"
+            android:textColor="#FFFFFF"
+            android:textSize="18sp"
+            android:textStyle="bold" />
+
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/trackPickerRecyclerView"
+            android:layout_width="match_parent"
+            android:layout_height="220dp"
+            android:descendantFocusability="afterDescendants"
+            android:focusable="false" />
+    </LinearLayout>
+
+    <!-- Virtual Remote Number Pad Overlay -->
+    <include
+        android:id="@+id/numPadInclude"
+        layout="@layout/overlay_numpad"
+        android:visibility="gone" />
+
+    <!-- Settings Overlay Container -->
+    <include
+        android:id="@+id/settingsInclude"
+        layout="@layout/overlay_settings"
+        android:visibility="gone" />
+
+    <!-- Donate / Support CNCverse Overlay -->
+    <include
+        android:id="@+id/donateInclude"
+        layout="@layout/overlay_donate"
+        android:visibility="gone" />
+
+    <!-- First-Time Setup Wizard Overlay -->
+    <include
+        android:id="@+id/setupInclude"
+        layout="@layout/overlay_setup"
+        android:visibility="gone" />
+
+</FrameLayout>
