@@ -52,7 +52,8 @@ object ChannelCatalogMerger {
         zeeFreshChecker: (String) -> Boolean = ZeeRepository::hasFreshStream,
         extraChannels: List<Channel> = emptyList(),
         useStbNumbers: Boolean = false,
-        numberMapFile: File? = null
+        numberMapFile: File? = null,
+        tataPlayNumbers: Map<String, Int> = emptyMap()
     ): List<Channel> {
         val activeCnc = if (cncEnabled) cncChannels else emptyList()
         val hasJioOrZee = jioChannels.isNotEmpty() && (jioEnabled || zeeEnabled)
@@ -180,7 +181,8 @@ object ChannelCatalogMerger {
                 byKey[k] = existing.copy(
                     poster = existing.poster.ifBlank { ex.poster },
                     languages = mergedLangs,
-                    sources = mergedSources
+                    sources = mergedSources,
+                    jioChannelId = existing.jioChannelId.ifBlank { ex.jioChannelId }
                 )
             } else {
                 // Keep clean 0 so sequential 1..9999 numbering below never emits absurd 80000+ numbers
@@ -189,12 +191,25 @@ object ChannelCatalogMerger {
             }
         }
 
+        // Ensure zero ZeeRepo sources leak when ZeeRepo is disabled, refine categories/languages
+        // before collapsing dub families so Tata Play / stable numbering matches collapsed names
+        // (e.g. "Cartoon Network Hindi/Tamil/Telugu" -> "Cartoon Network" -> Tata Play #667).
+        val preCollapsed = byKey.values.map { ch ->
+            val sanitizedSources = if (!zeeEnabled) ch.sources.filterNot { it.provider == PROVIDER_ZEE } else ch.sources
+            ch.copy(
+                sources = sanitizedSources,
+                category = ChannelClassifier.refineCategory(ch.name, ch.category),
+                languages = ChannelClassifier.refineLanguages(ch.name, ch.category, ch.languages)
+            )
+        }
+        val collapsed = ChannelLanguage.collapse(preCollapsed)
+
         // Load persisted canonicalKey -> channel number map so toggling sources never shifts numbers.
         val persistedNumbers = loadNumberMap(numberMapFile)
         val reservedNumbers = persistedNumbers.values.filter { it in 1..9999 }.toHashSet()
         val usedNumbers = HashSet<Int>()
         val maxKnown = maxOf(
-            byKey.values.maxOfOrNull { if (it.number in 1..9999 && !it.isCustomPlaylist) it.number else 0 } ?: 0,
+            collapsed.maxOfOrNull { if (it.number in 1..9999 && !it.isCustomPlaylist) it.number else 0 } ?: 0,
             reservedNumbers.maxOrNull() ?: 0
         )
         var cursor = if (maxKnown in 1..8500) {
@@ -205,20 +220,26 @@ object ChannelCatalogMerger {
         val nextNumberMap = LinkedHashMap<String, Int>(persistedNumbers)
         var numberMapChanged = false
 
-        val numbered = byKey.entries.sortedWith(
-            compareBy<Map.Entry<String, Channel>> { it.value.isCustomPlaylist }
-                .thenBy { (it.value.number.takeIf { n -> n in 1..9999 } ?: persistedNumbers[it.key] ?: 0) <= 0 }
-                .thenBy { it.value.number.takeIf { n -> n in 1..9999 } ?: persistedNumbers[it.key] ?: Int.MAX_VALUE }
-                .thenBy { it.value.name }
+        fun canonFor(ch: Channel): String = canonicalKey(ch.name).ifEmpty { ch.normalizedName }
+
+        fun preferredTargetNum(canonKey: String, ch: Channel): Int {
+            val tpNum = tataPlayNumbers[canonKey]
+            if (tpNum != null && tpNum in 1..9999) return tpNum
+            if (!ch.isCustomPlaylist && ch.number in 1..9999) return ch.number
+            val persisted = persistedNumbers[canonKey]
+            if (persisted != null && persisted in 1..9999) return persisted
+            if (ch.number in 1..9999) return ch.number
+            return 0
+        }
+
+        val numbered = collapsed.map { canonFor(it) to it }.sortedWith(
+            compareBy<Pair<String, Channel>> { it.second.isCustomPlaylist && (tataPlayNumbers[it.first] ?: 0) !in 1..9999 }
+                .thenBy { preferredTargetNum(it.first, it.second) <= 0 }
+                .thenBy { (tataPlayNumbers[it.first] ?: 0) !in 1..9999 }
+                .thenBy { preferredTargetNum(it.first, it.second).takeIf { n -> n in 1..9999 } ?: Int.MAX_VALUE }
+                .thenBy { it.second.name }
         ).map { (canonKey, ch) ->
-            val refinedCat = ChannelClassifier.refineCategory(ch.name, ch.category)
-            val refinedLangs = ChannelClassifier.refineLanguages(ch.name, ch.category, ch.languages)
-            val candidateNum = when {
-                !ch.isCustomPlaylist && ch.number in 1..9999 -> ch.number
-                persistedNumbers[canonKey] in 1..9999 -> persistedNumbers[canonKey]!!
-                ch.number in 1..9999 -> ch.number
-                else -> 0
-            }
+            val candidateNum = preferredTargetNum(canonKey, ch)
             val finalNum = if (candidateNum in 1..9999 && usedNumbers.add(candidateNum)) {
                 candidateNum
             } else {
@@ -235,31 +256,15 @@ object ChannelCatalogMerger {
                 nextNumberMap[canonKey] = finalNum
                 numberMapChanged = true
             }
-            ch.copy(
-                number = finalNum,
-                category = refinedCat,
-                languages = refinedLangs
-            )
+            ch.copy(number = finalNum)
         }
         if (numberMapChanged && numberMapFile != null) {
             saveNumberMap(numberMapFile, nextNumberMap)
         }
 
-        // Ensure zero ZeeRepo sources leak when ZeeRepo is disabled
-        val zeeSanitized = if (!zeeEnabled) {
-            numbered.map { ch ->
-                ch.copy(sources = ch.sources.filterNot { it.provider == PROVIDER_ZEE })
-            }
-        } else {
-            numbered
-        }
-
-        // Collapse multi-language dub families across all sources
-        val collapsed = ChannelLanguage.collapse(zeeSanitized)
-
         // Hide inactive / not-in-plan channels when toggled OR auto-enabled (JioTV without CNCVerse).
         val filtered = if (hasJioOrZee && shouldHideNotInPlan) {
-            collapsed.filterNot { ch ->
+            numbered.filterNot { ch ->
                 if (ch.isCustomPlaylist) return@filterNot false
                 val hasAltSource = ch.sources.any { src ->
                     (cncEnabled && src.addonBase.isNotBlank()) ||
@@ -275,7 +280,7 @@ object ChannelCatalogMerger {
                 (blockedByPlan && !hasAltSource) || ch.sources.isEmpty()
             }
         } else {
-            collapsed
+            numbered
         }
 
         return filtered.sortedWith(compareBy<Channel> { it.number }.thenBy { it.name })

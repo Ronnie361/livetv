@@ -157,6 +157,18 @@ enum class SubtitleEdgeStyle(val label: String) {
     }
 }
 
+enum class ChannelNumbering(val label: String) {
+    JIO_ID("JioTV ID"),
+    JIO_STB("Jio STB Number"),
+    TATA_PLAY("Tata Play Number");
+
+    companion object {
+        fun fromName(name: String?, legacyUseStb: Boolean = false): ChannelNumbering =
+            entries.firstOrNull { it.name == name }
+                ?: if (legacyUseStb) JIO_STB else JIO_ID
+    }
+}
+
 sealed class FilterMode {
     data object All : FilterMode()
     data object RecentlyViewed : FilterMode()

@@ -31,13 +31,17 @@ import androidx.media3.exoplayer.drm.HttpMediaDrmCallback
 import androidx.media3.exoplayer.drm.MediaDrmCallback
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import `is`.live.tv.data.jio.CatchupRequest
 import `is`.live.tv.data.jio.JioApiClient
 import `is`.live.tv.data.jio.JioChannelNotInPlanException
 import `is`.live.tv.data.jio.JioClock
 import `is`.live.tv.data.jio.JioSessionExpiredException
 import `is`.live.tv.data.jio.JioStreamData
+import `is`.live.tv.data.jio.FastUrlMacroReplacer
 import `is`.live.tv.data.jio.SamsungTvPlusRepository
+import `is`.live.tv.data.jio.XiaomiTvPlusRepository
 import `is`.live.tv.data.jio.ZeeRepository
 import `is`.live.tv.data.model.BufferPreset
 import `is`.live.tv.data.model.Channel
@@ -64,7 +68,8 @@ class TvPlayerManager(
     private val listener: Listener,
     initialBufferPreset: BufferPreset = BufferPreset.BALANCED,
     initialUseTextureView: Boolean = false,
-    private val settingsStore: SettingsStore? = null
+    private val settingsStore: SettingsStore? = null,
+    private val isCncAvailable: () -> Boolean = { true }
 ) {
 
     interface Listener {
@@ -308,9 +313,25 @@ class TvPlayerManager(
         }
     }
 
+    private var trackSelector: DefaultTrackSelector? = null
+    private var bandwidthMeter: DefaultBandwidthMeter? = null
     private var player: ExoPlayer = buildPlayer()
 
     private fun buildPlayer(): ExoPlayer {
+        val selector = DefaultTrackSelector(context.applicationContext).apply {
+            parameters = buildUponParameters()
+                .setAllowVideoMixedMimeTypeAdaptiveness(true)
+                .setAllowVideoNonSeamlessAdaptiveness(true)
+                .setForceLowestBitrate(false)
+                .build()
+        }
+        trackSelector = selector
+
+        val bwMeter = DefaultBandwidthMeter.Builder(context.applicationContext)
+            .setInitialBitrateEstimate(INITIAL_BITRATE_ESTIMATE_BPS)
+            .build()
+        bandwidthMeter = bwMeter
+
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 bufferPreset.minBufferMs,
@@ -323,6 +344,8 @@ class TvPlayerManager(
             .build()
 
         return ExoPlayer.Builder(context.applicationContext)
+            .setTrackSelector(selector)
+            .setBandwidthMeter(bwMeter)
             .setLoadControl(loadControl)
             .build()
             .apply {
@@ -424,8 +447,9 @@ class TvPlayerManager(
         listener.onCatchupStateChanged(null)
         listener.onCueLinesChanged(emptyList())
 
-        val cncEnabled = (settingsStore?.cncVerseEnabled ?: true) && !channel.isCustomPlaylist
-        val gen = session.startNewTune(channel, preferredProvider, cncEnabled = cncEnabled)
+        val cncEnabled = (settingsStore?.cncVerseEnabled ?: true) && isCncAvailable() && !channel.isCustomPlaylist
+        val order = settingsStore?.sourceOrder ?: SettingsStore.DEFAULT_SOURCE_ORDER
+        val gen = session.startNewTune(channel, preferredProvider, cncEnabled = cncEnabled, sourceOrder = order)
         lastGen = gen
         activeChannel = channel
         activePreferredProvider = preferredProvider
@@ -445,7 +469,7 @@ class TvPlayerManager(
             notInPlanIds = settingsStore?.notInPlanChannels.orEmpty(),
             isJioLoggedIn = settingsStore?.isJioLoggedIn ?: false,
             jioEnabled = settingsStore?.jioTvEnabled ?: true,
-            cncEnabled = settingsStore?.cncVerseEnabled ?: true,
+            cncEnabled = (settingsStore?.cncVerseEnabled ?: true) && isCncAvailable(),
             zeeEnabled = settingsStore?.zeeRepoEnabled ?: true,
             samsungEnabled = settingsStore?.samsungTvEnabled ?: true,
             xiaomiEnabled = settingsStore?.xiaomiTvEnabled ?: true,
@@ -453,7 +477,8 @@ class TvPlayerManager(
             iptvOrgEnabled = settingsStore?.publicIptvEnabled ?: false,
             streamPreference = settingsStore?.streamPreference ?: StreamPreference.DASH_FIRST,
             preferredLanguageName = preferredLanguageName,
-            explicitSourceIndex = explicitSourceIndex
+            explicitSourceIndex = explicitSourceIndex,
+            sourceOrder = order
         ).toMutableList()
         candidateIndex = -1
         applyTrackConstraints(clearAudioOverride = true, clearVideoOverride = true)
@@ -751,6 +776,18 @@ class TvPlayerManager(
             when (cand) {
                 is PlaybackCandidate.JioAuthLazy -> resolveJioLazyCandidateAsync(gen, cand)
                 is PlaybackCandidate.ZeeAuthLazy -> resolveZeeLazyCandidateAsync(gen, cand)
+                is PlaybackCandidate.DirectHls -> {
+                    activeJioChannelIdForRefresh = null
+                    cancelTokenRefresh()
+                    val hydrated = hydrateFastMacrosIfNeeded(cand)
+                    if (XiaomiTvPlusRepository.isPlutoUrl(hydrated.url) &&
+                        hydrated.headers.keys.none { it.equals("authorization", ignoreCase = true) }
+                    ) {
+                        resolvePlutoTokenAndPrepareAsync(gen, hydrated)
+                    } else {
+                        prepareCandidate(hydrated)
+                    }
+                }
                 else -> {
                     activeJioChannelIdForRefresh = null
                     cancelTokenRefresh()
@@ -759,6 +796,47 @@ class TvPlayerManager(
             }
         } else {
             tryBridgeFallbackAsync(gen)
+        }
+    }
+
+    private fun hydrateFastMacrosIfNeeded(cand: PlaybackCandidate.DirectHls): PlaybackCandidate.DirectHls {
+        if (!FastUrlMacroReplacer.hasUnresolvedMacros(cand.url)) return cand
+        val title = activeChannel?.name.orEmpty()
+        val replaced = when {
+            cand.provider.equals(XiaomiTvPlusRepository.PROVIDER_XIAOMI, ignoreCase = true) ->
+                FastUrlMacroReplacer.replaceForXiaomi(
+                    url = cand.url,
+                    channelTitle = title,
+                    country = settingsStore?.xiaomiRegion?.takeIf { it != "all" } ?: "in"
+                )
+            cand.provider.equals("TCLPlus", ignoreCase = true) ->
+                FastUrlMacroReplacer.replaceForTcl(
+                    url = cand.url,
+                    channelTitle = title,
+                    country = settingsStore?.tclRegion?.takeIf { it != "all" } ?: "us"
+                )
+            else -> cand.url
+        }
+        return if (replaced == cand.url) cand else cand.copy(url = replaced)
+    }
+
+    private fun resolvePlutoTokenAndPrepareAsync(gen: Long, cand: PlaybackCandidate.DirectHls) {
+        listener.onPlaybackStateChanged(isBuffering = true, isPlaying = false)
+        listener.onSourceInfoChanged("${cand.provider} · Authorizing...")
+        currentFallbackFuture = ioExecutor.submit {
+            val token = XiaomiTvPlusRepository.getPlutoBearerToken()
+            mainHandler.post {
+                if (!session.isActiveGeneration(gen)) return@post
+                val updated = if (!token.isNullOrBlank()) {
+                    val nextHeaders = LinkedHashMap<String, String>(cand.headers)
+                    nextHeaders["authorization"] = "Bearer $token"
+                    nextHeaders.putIfAbsent("plutotv-device-dnt", "1")
+                    cand.copy(headers = nextHeaders)
+                } else {
+                    cand
+                }
+                prepareCandidate(updated)
+            }
         }
     }
 
@@ -1225,17 +1303,24 @@ class TvPlayerManager(
             if (bestGroup != null && bestIdx >= 0) {
                 builder.setOverrideForType(TrackSelectionOverride(bestGroup.mediaTrackGroup, bestIdx))
                 builder.clearVideoSizeConstraints()
+                builder.setForceHighestSupportedBitrate(true)
                 appliedOverride = true
             }
             if (!appliedOverride) {
-                builder.setMinVideoSize(0, activeExactHeight)
+                // Allow highest available track up to the requested cap (never lock minVideoSize,
+                // which breaks streams whose top variant is below 1080p like 720p/540p).
+                builder.setMinVideoSize(0, 0)
                 builder.setMaxVideoSize(Int.MAX_VALUE, activeExactHeight)
+                builder.setForceHighestSupportedBitrate(true)
             }
         } else if (activeMaxHeight > 0) {
             builder.clearVideoSizeConstraints()
             builder.setMaxVideoSize(Int.MAX_VALUE, activeMaxHeight)
+            builder.setForceHighestSupportedBitrate(true)
         } else {
             builder.clearVideoSizeConstraints()
+            builder.setForceHighestSupportedBitrate(false)
+            builder.setForceLowestBitrate(false)
         }
         val lang = preferredLangCode
         if (!lang.isNullOrBlank()) {
@@ -1403,6 +1488,7 @@ class TvPlayerManager(
     companion object {
         private const val MAX_AUTO_RETRIES = 2
         private const val STALE_CUE_TTL_MS = 4_500L
+        private const val INITIAL_BITRATE_ESTIMATE_BPS = 8_000_000L
 
         internal fun cleanCueLines(rawLines: List<String>): List<String> {
             val split = rawLines.flatMap { it.split('\n') }

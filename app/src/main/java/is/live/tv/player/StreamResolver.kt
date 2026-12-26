@@ -8,8 +8,11 @@ import `is`.live.tv.data.jio.SamsungTvPlusRepository
 import `is`.live.tv.data.model.Channel
 import `is`.live.tv.data.model.StreamPreference
 import `is`.live.tv.data.model.StreamSource
+import `is`.live.tv.data.prefs.SettingsStore
 import `is`.live.tv.data.repo.CncPayloadDecoder
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 
 sealed class PlaybackCandidate {
     abstract val url: String
@@ -87,33 +90,97 @@ object StreamResolver {
     const val JTV_DEFAULT_UA =
         "OTT Navigator/1.7.1.4 (Linux;Android 13; en; 1fin92n)"
 
+    fun sourceTier(src: StreamSource): String = when {
+        src.provider.equals(ChannelCatalogMerger.PROVIDER_JIO, ignoreCase = true) -> "JioTV"
+        src.provider.equals(ChannelCatalogMerger.PROVIDER_ZEE, ignoreCase = true) -> "ZeeRepo"
+        src.provider == SamsungTvPlusRepository.PROVIDER_SAMSUNG -> "SamsungTV+"
+        src.provider == FastM3uSourceRepository.PROVIDER_XIAOMI -> "XiaomiTV+"
+        src.provider == FastM3uSourceRepository.PROVIDER_TCL -> "TCLPlus"
+        src.provider == PublicIptvRepository.PROVIDER_IPTV_ORG -> "PublicIPTV"
+        src.provider.startsWith("Playlist:") -> "Custom"
+        src.addonBase.isNotBlank() ||
+            src.provider.equals("JioTvPlus", ignoreCase = true) ||
+            src.provider.equals("JioHotstar2", ignoreCase = true) -> "CNCVerse"
+        else -> "Custom"
+    }
+
+    /**
+     * Lightweight background reachability probe for CNCVerse streams.
+     * Prioritizes non-Jio proxy/HLS streams (e.g. sxcce.dpdns.org) because embedded
+     * cdn.jio.com links often return 403 without session cookies.
+     */
+    fun probeCncVerseReachable(cncChannels: List<Channel>, timeoutMs: Int = 6_000): Boolean {
+        val rawStreams = cncChannels.asSequence()
+            .flatMap { it.sources.asSequence() }
+            .filter { sourceTier(it) == "CNCVerse" }
+            .flatMap { it.streams.asSequence() }
+            .filter { it.url.startsWith("http://", true) || it.url.startsWith("https://", true) }
+            .filterNot { JioApiClient.isStreamTokenExpired(it.url) }
+            .map { it.url to it.userAgent.ifBlank { JTV_DEFAULT_UA } }
+            .distinctBy { it.first }
+            .toList()
+        val nonJio = rawStreams.filterNot { it.first.contains("cdn.jio.com", ignoreCase = true) }.take(4)
+        val jioOnly = rawStreams.filter { it.first.contains("cdn.jio.com", ignoreCase = true) }.take(2)
+        val sampleUrls = (nonJio + jioOnly).take(5)
+        if (sampleUrls.isEmpty()) return false
+        for ((urlStr, ua) in sampleUrls) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = timeoutMs
+                    readTimeout = timeoutMs
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", ua)
+                }
+                val code = conn.responseCode
+                if (code in 200..299) {
+                    val snippet = conn.inputStream.use { inp ->
+                        val buf = ByteArray(256)
+                        val n = inp.read(buf)
+                        if (n > 0) String(buf, 0, n, Charsets.UTF_8) else ""
+                    }
+                    if (snippet.contains("#EXTM3U") || snippet.contains("<MPD") || snippet.isNotBlank()) {
+                        return true
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return false
+    }
+
     fun orderSourcesForChannel(
         channel: Channel,
         preferredProvider: String? = null,
         preferredLanguageName: String? = null,
-        explicitSourceIndex: Int = -1
+        explicitSourceIndex: Int = -1,
+        sourceOrder: List<String> = SettingsStore.DEFAULT_SOURCE_ORDER
     ): List<Pair<Int, StreamSource>> {
-        val preferredIsJioOrZee = preferredProvider.equals(ChannelCatalogMerger.PROVIDER_JIO, ignoreCase = true) ||
-            preferredProvider.equals(ChannelCatalogMerger.PROVIDER_ZEE, ignoreCase = true)
+        val rankMap = HashMap<String, Int>(sourceOrder.size)
+        sourceOrder.forEachIndexed { idx, key -> rankMap.putIfAbsent(key, idx) }
         val langNorm = preferredLanguageName?.trim()?.lowercase().orEmpty()
         return channel.sources.mapIndexed { idx, src -> idx to src }
             .sortedWith(
                 compareBy(
                     { (idx, src) ->
+                        if (explicitSourceIndex >= 0 && idx == explicitSourceIndex) -1
+                        else rankMap[sourceTier(src)] ?: sourceOrder.size
+                    },
+                    { (_, src) ->
+                        // Within the same tier (e.g. JioTvPlus vs JioHotstar2 inside CNCVerse),
+                        // honor remembered preferredProvider before default provider tie-break.
+                        if (!preferredProvider.isNullOrBlank() &&
+                            src.provider.equals(preferredProvider, ignoreCase = true)
+                        ) 0 else 1
+                    },
+                    { (_, src) ->
                         when {
-                            explicitSourceIndex >= 0 && idx == explicitSourceIndex -> -1
-                            src.provider.equals(ChannelCatalogMerger.PROVIDER_JIO, ignoreCase = true) -> 0
-                            src.provider.equals(ChannelCatalogMerger.PROVIDER_ZEE, ignoreCase = true) -> 1
-                            !preferredProvider.isNullOrBlank() && !preferredIsJioOrZee &&
-                                src.provider.equals(preferredProvider, ignoreCase = true) -> 2
-                            src.provider.equals("JioTvPlus", ignoreCase = true) -> 3
-                            src.provider.equals("JioHotstar2", ignoreCase = true) -> 4
-                            src.addonBase.isNotBlank() -> 5
-                            src.provider == SamsungTvPlusRepository.PROVIDER_SAMSUNG -> 6
-                            src.provider == FastM3uSourceRepository.PROVIDER_XIAOMI -> 7
-                            src.provider == FastM3uSourceRepository.PROVIDER_TCL -> 8
-                            src.provider == PublicIptvRepository.PROVIDER_IPTV_ORG -> 9
-                            else -> 10
+                            src.provider.equals("JioTvPlus", ignoreCase = true) -> 0
+                            src.provider.equals("JioHotstar2", ignoreCase = true) -> 1
+                            else -> 2
                         }
                     },
                     { (_, src) ->
@@ -140,10 +207,11 @@ object StreamResolver {
         iptvOrgEnabled: Boolean = true,
         streamPreference: StreamPreference = StreamPreference.DASH_FIRST,
         preferredLanguageName: String? = null,
-        explicitSourceIndex: Int = -1
+        explicitSourceIndex: Int = -1,
+        sourceOrder: List<String> = SettingsStore.DEFAULT_SOURCE_ORDER
     ): List<PlaybackCandidate> {
         val result = ArrayList<PlaybackCandidate>()
-        for ((sourceIdx, source) in orderSourcesForChannel(channel, preferredProvider, preferredLanguageName, explicitSourceIndex)) {
+        for ((sourceIdx, source) in orderSourcesForChannel(channel, preferredProvider, preferredLanguageName, explicitSourceIndex, sourceOrder)) {
             if (!channel.isCustomPlaylist && source.provider.equals(ChannelCatalogMerger.PROVIDER_JIO, ignoreCase = true)) {
                 if (!jioEnabled || !isJioLoggedIn || source.jioChannelId.isBlank() || source.jioChannelId in notInPlanIds) {
                     continue
@@ -352,10 +420,15 @@ class PlaybackSession {
     private var nextBridgePos: Int = 0
 
     @Synchronized
-    fun startNewTune(ch: Channel, preferredProvider: String? = null, cncEnabled: Boolean = true): Long {
+    fun startNewTune(
+        ch: Channel,
+        preferredProvider: String? = null,
+        cncEnabled: Boolean = true,
+        sourceOrder: List<String> = SettingsStore.DEFAULT_SOURCE_ORDER
+    ): Long {
         generation++
         orderedBridgeIndices = if (cncEnabled) {
-            StreamResolver.orderSourcesForChannel(ch, preferredProvider)
+            StreamResolver.orderSourcesForChannel(ch, preferredProvider, sourceOrder = sourceOrder)
                 .filter { (_, src) -> src.addonBase.isNotBlank() && src.rawCncId.isNotBlank() }
                 .map { it.first }
         } else {

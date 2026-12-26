@@ -28,12 +28,53 @@ class EpgRepository(private val cacheDir: File) {
     @Volatile private var xmltvMap: Map<String, List<EpgProgram>> = emptyMap()
     @Volatile private var xmltvByName: Map<String, List<EpgProgram>> = emptyMap()
     @Volatile private var xmltvLoadedAtMs: Long = 0L
+    @Volatile private var samsungEnabled: Boolean = false
     @Volatile private var samsungRegion: String = SamsungTvPlusRepository.DEFAULT_REGION
+    @Volatile private var xiaomiRegion: String = "in"
+    @Volatile private var indianXmltvEnabled: Boolean = true
+    @Volatile private var tclEnabled: Boolean = false
+    @Volatile private var tclRegion: String = "in"
     private val xmltvLock = Any()
     private val diskCacheDir: File = File(cacheDir, "epg_native_cache_v1")
 
     fun setInlinePrograms(map: Map<String, List<EpgProgram>>) {
         inlineEpgMap = map
+    }
+
+    fun setXiaomiRegion(region: String) {
+        val next = region.trim().lowercase().ifBlank { "in" }
+        xiaomiRegion = if (next == "all") "in" else next
+    }
+
+    fun setEnabledSources(
+        indianXmltv: Boolean,
+        samsung: Boolean,
+        samsungReg: String,
+        tcl: Boolean,
+        tclReg: String
+    ) {
+        val nextSamReg = samsungReg.trim().lowercase().ifBlank { SamsungTvPlusRepository.DEFAULT_REGION }
+        val nextTclReg = tclReg.trim().lowercase().ifBlank { "in" }
+        if (indianXmltv != indianXmltvEnabled ||
+            samsung != samsungEnabled ||
+            nextSamReg != samsungRegion ||
+            tcl != tclEnabled ||
+            nextTclReg != tclRegion
+        ) {
+            indianXmltvEnabled = indianXmltv
+            samsungEnabled = samsung
+            samsungRegion = nextSamReg
+            tclEnabled = tcl
+            tclRegion = nextTclReg
+            xmltvLoadedAtMs = 0L
+        }
+    }
+
+    fun setTclEnabled(enabled: Boolean) {
+        if (enabled != tclEnabled) {
+            tclEnabled = enabled
+            xmltvLoadedAtMs = 0L
+        }
     }
 
     fun setSamsungRegion(region: String) {
@@ -50,6 +91,9 @@ class EpgRepository(private val cacheDir: File) {
             val rawSamId = jioChannelId.removePrefix("sam:")
             xmltvMap[rawSamId]?.takeIf { it.isNotEmpty() }?.let { return it }
             inlineEpgMap[jioChannelId]?.takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        if (jioChannelId.startsWith(XiaomiTvPlusRepository.EPG_PREFIX)) {
+            XiaomiTvPlusRepository.getCachedEpg(jioChannelId).takeIf { it.isNotEmpty() }?.let { return it }
         }
         if (jioChannelId.isNotBlank() && jioChannelId.all { it.isDigit() }) {
             nativeCache[jioChannelId]?.second?.takeIf { it.isNotEmpty() }?.let { return it }
@@ -71,7 +115,8 @@ class EpgRepository(private val cacheDir: File) {
         jioChannelId: String,
         channelName: String,
         preferNativeJio: Boolean,
-        nowMs: Long = JioClock.nowMs()
+        nowMs: Long = JioClock.nowMs(),
+        allowXmltvLoad: Boolean = true
     ): Pair<List<EpgProgram>, Boolean> {
         // 0. Samsung TV+ XMLTV full schedule takes priority over short inline programs when loaded
         if (jioChannelId.startsWith("sam:")) {
@@ -79,6 +124,12 @@ class EpgRepository(private val cacheDir: File) {
             xmltvMap[rawSamId]?.takeIf { it.isNotEmpty() }?.let { return it to false }
             val inline = inlineEpgMap[jioChannelId]
             if (!inline.isNullOrEmpty()) return inline to false
+        }
+
+        // 0b. Direct Xiaomi TV+ EPG API (/mitv/epg/channels)
+        if (jioChannelId.startsWith(XiaomiTvPlusRepository.EPG_PREFIX)) {
+            val xia = XiaomiTvPlusRepository.getEpgForChannel(jioChannelId, region = xiaomiRegion, nowMs = nowMs)
+            if (xia.isNotEmpty()) return xia to false
         }
 
         // 1. Official JioTV native EPG works for ALL numeric Jio IDs (even channels not in plan!)
@@ -89,8 +140,10 @@ class EpgRepository(private val cacheDir: File) {
             }
         }
 
-        // 2. Fallback to mitthu786/tvepg & tsneh-tvepg.vercel.app XMLTV feeds
-        ensureXmltvLoaded()
+        // 2. Fallback to XMLTV feeds (skip synchronous blocking load when invoked by EPG Grid rows)
+        if (allowXmltvLoad) {
+            ensureXmltvLoaded()
+        }
         val keyId = jioChannelId.trim()
         val listById = if (keyId.isNotEmpty()) xmltvMap[keyId] ?: xmltvMap["jtv$keyId"] ?: xmltvMap["$keyId.in"] else null
         val normName = normalizeName(channelName)
@@ -252,74 +305,155 @@ class EpgRepository(private val cacheDir: File) {
         }
     }
 
-    /** Preloads merged XMLTV fallback feeds asynchronously so logged-out / non-Jio EPG is instant. */
-    fun preloadXmltv() {
-        ensureXmltvLoaded()
+    /** Preloads merged XMLTV fallback feeds asynchronously, publishing fast guides before large TCL feeds. */
+    fun preloadXmltv(onBatchReady: (() -> Unit)? = null) {
+        ensureXmltvLoaded(onBatchReady)
     }
 
-    private fun ensureXmltvLoaded() {
+    private fun publishXmltv(
+        mergedById: HashMap<String, MutableList<EpgProgram>>,
+        mergedIdToNames: HashMap<String, MutableList<String>>,
+        loadedAtMs: Long,
+        onBatchReady: (() -> Unit)?
+    ) {
+        if (mergedById.isEmpty()) return
+        val idSnap = HashMap<String, List<EpgProgram>>(mergedById.size)
+        for ((cid, list) in mergedById) {
+            idSnap[cid] = list.sortedBy { it.startMs }
+        }
+        val byName = HashMap<String, List<EpgProgram>>(mergedIdToNames.size)
+        for ((cid, names) in mergedIdToNames) {
+            val progs = idSnap[cid] ?: continue
+            for (n in names) {
+                if (n.isNotEmpty() && n !in byName) {
+                    byName[n] = progs
+                }
+            }
+        }
+        xmltvMap = idSnap
+        xmltvByName = byName
+        xmltvLoadedAtMs = loadedAtMs
+        onBatchReady?.invoke()
+    }
+
+    private fun ensureXmltvLoaded(onBatchReady: (() -> Unit)? = null) {
         val now = System.currentTimeMillis()
-        if (xmltvMap.isNotEmpty() && (now - xmltvLoadedAtMs) < XMLTV_TTL_MS) return
+        if (xmltvLoadedAtMs > 0L && (now - xmltvLoadedAtMs) < XMLTV_TTL_MS) return
         synchronized(xmltvLock) {
-            if (xmltvMap.isNotEmpty() && (now - xmltvLoadedAtMs) < XMLTV_TTL_MS) return
+            if (xmltvLoadedAtMs > 0L && (now - xmltvLoadedAtMs) < XMLTV_TTL_MS) return
             val mergedById = HashMap<String, MutableList<EpgProgram>>(1024)
             val mergedIdToNames = HashMap<String, MutableList<String>>(1024)
 
-            // Load Jio XMLTV group (first working URL) + general mitthu786/tvepg feed so
-            // channels work even when not signed in to JioTV or when JioTV source is disabled.
             val regionCode = samsungRegion.ifBlank { "in" }
-            val feedGroups = mutableListOf(
-                XMLTV_JIO_CACHE_FILE to listOf(
-                    "https://avkb.short.gy/jioepg.xml.gz",
-                    "https://raw.githubusercontent.com/mitthu786/tvepg/main/jiotv/epg.xml.gz"
-                ),
-                XMLTV_ALL_CACHE_FILE to listOf(
-                    "https://raw.githubusercontent.com/mitthu786/tvepg/main/epg.xml.gz",
-                    "https://avkb.short.gy/epg.xml.gz"
-                ),
-                XMLTV_TATA_CACHE_FILE to listOf(
-                    "https://raw.githubusercontent.com/mitthu786/tvepg/main/tataplay/epg.xml.gz"
-                )
-            )
-            if (regionCode != "all") {
-                feedGroups.add(
-                    "epg_xmltv_samsung_$regionCode.xml" to listOf(
+            val tclReg = tclRegion.ifBlank { "in" }
+            val needTclIn = tclEnabled && (tclReg == "in" || tclReg == "all")
+            val needTclUs = tclEnabled && (tclReg == "us" || tclReg == "ca" || tclReg == "all")
+            val needIndian = indianXmltvEnabled || needTclIn
+
+            val fastGroups = mutableListOf<Pair<String, List<String>>>()
+            if (samsungEnabled && regionCode != "all") {
+                fastGroups.add(
+                    "epg_xmltv_samsung_$regionCode.tsv" to listOf(
                         "https://i.mjh.nz/SamsungTVPlus/$regionCode.xml.gz",
                         "https://raw.githubusercontent.com/matthuisman/i.mjh.nz/master/SamsungTVPlus/$regionCode.xml.gz"
                     )
                 )
             }
-            for ((fileName, urls) in feedGroups) {
+            if (needIndian) {
+                fastGroups.add(
+                    XMLTV_TATA_CACHE_FILE to listOf(
+                        "https://raw.githubusercontent.com/mitthu786/tvepg/main/tataplay/epg.xml.gz"
+                    )
+                )
+                fastGroups.add(
+                    XMLTV_JIO_CACHE_FILE to listOf(
+                        "https://avkb.short.gy/jioepg.xml.gz",
+                        "https://raw.githubusercontent.com/mitthu786/tvepg/main/jiotv/epg.xml.gz"
+                    )
+                )
+            }
+
+            val largeGroups = mutableListOf<Pair<String, List<String>>>()
+            if (tclEnabled) {
+                largeGroups.add(
+                    XMLTV_PLEX_CACHE_FILE to listOf(
+                        "https://i.mjh.nz/Plex/all.xml.gz",
+                        "https://epgshare01.online/epgshare01/epg_ripper_PLEX1.xml.gz"
+                    )
+                )
+            }
+            if (needTclIn) {
+                largeGroups.add(
+                    XMLTV_EPGSHARE_IN_CACHE_FILE to listOf(
+                        "https://epgshare01.online/epgshare01/epg_ripper_IN1.xml.gz"
+                    )
+                )
+            }
+            if (needTclUs) {
+                largeGroups.add(
+                    XMLTV_EPGSHARE_US_CACHE_FILE to listOf(
+                        "https://epgshare01.online/epgshare01/epg_ripper_US2.xml.gz"
+                    )
+                )
+            }
+
+            // Reclaim disk space from legacy uncompressed XMLTV dumps and disabled source caches.
+            val activeFiles = (fastGroups + largeGroups).map { it.first }.toHashSet()
+            cleanupUnusedXmltvFiles(activeFiles)
+
+            for ((fileName, urls) in fastGroups) {
                 val f = File(cacheDir, fileName)
                 val stale = !f.exists() || f.length() == 0L || (now - f.lastModified()) > XMLTV_TTL_MS
                 if (stale) {
                     for (feedUrl in urls) {
-                        if (downloadXmltv(feedUrl, f)) break
+                        if (downloadXmltvCompact(feedUrl, f, now)) break
                     }
                 }
                 if (f.exists() && f.length() > 0L) {
-                    parseXmltvInto(f, now, mergedById, mergedIdToNames)
+                    parseCompactTsvInto(f, now, mergedById, mergedIdToNames)
                 }
             }
             if (mergedById.isNotEmpty()) {
-                mergedById.values.forEach { it.sortBy { p -> p.startMs } }
-                val byName = HashMap<String, List<EpgProgram>>(mergedIdToNames.size)
-                for ((cid, names) in mergedIdToNames) {
-                    val progs = mergedById[cid] ?: continue
-                    for (n in names) {
-                        if (n.isNotEmpty() && n !in byName) {
-                            byName[n] = progs
+                publishXmltv(mergedById, mergedIdToNames, now, onBatchReady)
+            }
+
+            if (largeGroups.isNotEmpty()) {
+                for ((fileName, urls) in largeGroups) {
+                    val f = File(cacheDir, fileName)
+                    val stale = !f.exists() || f.length() == 0L || (now - f.lastModified()) > XMLTV_TTL_MS
+                    if (stale) {
+                        for (feedUrl in urls) {
+                            if (downloadXmltvCompact(feedUrl, f, now)) break
                         }
                     }
+                    if (f.exists() && f.length() > 0L) {
+                        parseCompactTsvInto(f, now, mergedById, mergedIdToNames)
+                    }
                 }
-                xmltvMap = mergedById
-                xmltvByName = byName
+                if (mergedById.isNotEmpty()) {
+                    publishXmltv(mergedById, mergedIdToNames, now, onBatchReady)
+                }
+            }
+            if (mergedById.isEmpty()) {
+                xmltvMap = emptyMap()
+                xmltvByName = emptyMap()
                 xmltvLoadedAtMs = now
             }
         }
     }
 
-    private fun downloadXmltv(urlStr: String, outFile: File): Boolean {
+    private fun cleanupUnusedXmltvFiles(activeFiles: Set<String>) {
+        try {
+            cacheDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith("epg_xmltv_") && f.name !in activeFiles) {
+                    f.delete()
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun downloadXmltvCompact(urlStr: String, outFile: File, nowMs: Long): Boolean {
         var current = urlStr
         var redirects = 0
         var conn: HttpURLConnection? = null
@@ -356,7 +490,9 @@ class EpgRepository(private val cacheDir: File) {
             val tmp = File(outFile.parentFile, "${outFile.name}.tmp")
             try {
                 stream.use { input ->
-                    tmp.outputStream().use { out -> input.copyTo(out) }
+                    tmp.bufferedWriter(Charsets.UTF_8).use { writer ->
+                        compactXmltvToTsv(input, writer, nowMs)
+                    }
                 }
                 if (tmp.length() > 0L) {
                     if (!tmp.renameTo(outFile)) {
@@ -374,73 +510,37 @@ class EpgRepository(private val cacheDir: File) {
         }
     }
 
-    private fun parseXmltvInto(
+    private fun parseCompactTsvInto(
         file: File,
         nowMs: Long,
         byId: HashMap<String, MutableList<EpgProgram>>,
         idToNames: HashMap<String, MutableList<String>>
     ) {
-        val dateFmt = SimpleDateFormat("yyyyMMddHHmmss Z", Locale.ENGLISH)
-        val pastCutoff = nowMs - 6 * 3600_000L
-        val futureCutoff = nowMs + 12 * 3600_000L
+        val pastCutoff = nowMs - PAST_WINDOW_MS
+        val futureCutoff = nowMs + FUTURE_WINDOW_MS
         try {
-            val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }
-            val xpp = factory.newPullParser()
-            FileInputStream(file).use { fis ->
-                xpp.setInput(fis, "UTF-8")
-                var event = xpp.eventType
-                var curChannelId: String? = null
-                var curTag = ""
-                var curStart = 0L
-                var curStop = 0L
-                var curTitle = ""
-                var curDesc = ""
-
-                while (event != XmlPullParser.END_DOCUMENT) {
-                    when (event) {
-                        XmlPullParser.START_TAG -> {
-                            curTag = xpp.name
-                            when (curTag) {
-                                "channel" -> curChannelId = xpp.getAttributeValue(null, "id")
-                                "programme" -> {
-                                    curChannelId = xpp.getAttributeValue(null, "channel")
-                                    curStart = parseXmltvMillis(xpp.getAttributeValue(null, "start"), dateFmt)
-                                    curStop = parseXmltvMillis(xpp.getAttributeValue(null, "stop"), dateFmt)
-                                    curTitle = ""
-                                    curDesc = ""
-                                }
+            file.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                for (line in lines) {
+                    if (line.length < 4) continue
+                    when (line[0]) {
+                        'C' -> {
+                            val parts = line.split('\t')
+                            if (parts.size >= 3 && parts[1].isNotEmpty() && parts[2].isNotEmpty()) {
+                                idToNames.getOrPut(parts[1]) { mutableListOf() }.add(parts[2])
                             }
                         }
-                        XmlPullParser.TEXT -> {
-                            val txt = xpp.text?.trim().orEmpty()
-                            if (txt.isNotEmpty()) {
-                                when (curTag) {
-                                    "display-name" -> {
-                                        val cid = curChannelId
-                                        if (!cid.isNullOrBlank()) {
-                                            idToNames.getOrPut(cid) { mutableListOf() }.add(normalizeName(txt))
-                                        }
-                                    }
-                                    "title" -> if (curTitle.isEmpty()) curTitle = txt
-                                    "desc" -> if (curDesc.isEmpty()) curDesc = txt
+                        'P' -> {
+                            val parts = line.split('\t', limit = 5)
+                            if (parts.size >= 5) {
+                                val start = parts[2].toLongOrNull() ?: continue
+                                val stop = parts[3].toLongOrNull() ?: continue
+                                if (stop > pastCutoff && start < futureCutoff && parts[4].isNotEmpty()) {
+                                    byId.getOrPut(parts[1]) { mutableListOf() }
+                                        .add(EpgProgram(parts[4], "", start, stop))
                                 }
                             }
-                        }
-                        XmlPullParser.END_TAG -> {
-                            if (xpp.name == "programme") {
-                                val cid = curChannelId
-                                if (!cid.isNullOrBlank() && curTitle.isNotEmpty() &&
-                                    curStop > pastCutoff && curStart < futureCutoff
-                                ) {
-                                    byId.getOrPut(cid) { mutableListOf() }
-                                        .add(EpgProgram(curTitle, curDesc, curStart, curStop))
-                                }
-                                curChannelId = null
-                            }
-                            curTag = ""
                         }
                     }
-                    event = xpp.next()
                 }
             }
         } catch (_: Exception) {
@@ -448,16 +548,84 @@ class EpgRepository(private val cacheDir: File) {
     }
 
     companion object {
-        private const val XMLTV_JIO_CACHE_FILE = "epg_xmltv_cache.xml"
-        private const val XMLTV_ALL_CACHE_FILE = "epg_xmltv_all.xml"
-        private const val XMLTV_TATA_CACHE_FILE = "epg_xmltv_tata.xml"
-        private const val XMLTV_TTL_MS = 12L * 60L * 60L * 1000L
+        private const val XMLTV_JIO_CACHE_FILE = "epg_xmltv_cache.tsv"
+        private const val XMLTV_TATA_CACHE_FILE = "epg_xmltv_tata.tsv"
+        private const val XMLTV_PLEX_CACHE_FILE = "epg_xmltv_plex.tsv"
+        private const val XMLTV_EPGSHARE_IN_CACHE_FILE = "epg_xmltv_epgshare_in.tsv"
+        private const val XMLTV_EPGSHARE_US_CACHE_FILE = "epg_xmltv_epgshare_us.tsv"
+        private const val XMLTV_TTL_MS = 24L * 60L * 60L * 1000L
+        private const val PAST_WINDOW_MS = 6L * 3600_000L
+        private const val FUTURE_WINDOW_MS = 36L * 3600_000L
         private const val NATIVE_CACHE_TTL_MS = 3L * 60L * 60L * 1000L
         private const val DISK_CACHE_TTL_MS = 3L * 60L * 60L * 1000L
         private const val CATCHUP_WINDOW_MS = 7L * 24L * 60L * 60L * 1000L
         private const val DAY_MS = 24L * 60L * 60L * 1000L
         private const val IST_OFFSET_MS = (5L * 60L + 30L) * 60L * 1000L
         private val ALNUM_REGEX = Regex("[^a-z0-9]")
+
+        internal fun compactXmltvToTsv(input: InputStream, writer: java.io.BufferedWriter, nowMs: Long) {
+            val dateFmt = SimpleDateFormat("yyyyMMddHHmmss Z", Locale.ENGLISH)
+            val pastCutoff = nowMs - PAST_WINDOW_MS
+            val futureCutoff = nowMs + FUTURE_WINDOW_MS
+            val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }
+            val xpp = factory.newPullParser()
+            xpp.setInput(input, "UTF-8")
+            var event = xpp.eventType
+            var curChannelId: String? = null
+            var curTag = ""
+            var curStart = 0L
+            var curStop = 0L
+            var curTitle = ""
+
+            while (event != XmlPullParser.END_DOCUMENT) {
+                when (event) {
+                    XmlPullParser.START_TAG -> {
+                        curTag = xpp.name
+                        when (curTag) {
+                            "channel" -> curChannelId = xpp.getAttributeValue(null, "id")?.replace('\t', ' ')?.trim()
+                            "programme" -> {
+                                curChannelId = xpp.getAttributeValue(null, "channel")?.replace('\t', ' ')?.trim()
+                                curStart = parseXmltvMillis(xpp.getAttributeValue(null, "start"), dateFmt)
+                                curStop = parseXmltvMillis(xpp.getAttributeValue(null, "stop"), dateFmt)
+                                curTitle = ""
+                            }
+                        }
+                    }
+                    XmlPullParser.TEXT -> {
+                        val txt = xpp.text?.trim().orEmpty()
+                        if (txt.isNotEmpty()) {
+                            when (curTag) {
+                                "display-name" -> {
+                                    val cid = curChannelId
+                                    if (!cid.isNullOrBlank()) {
+                                        val norm = normalizeName(txt)
+                                        if (norm.isNotEmpty()) {
+                                            writer.write("C\t$cid\t$norm\n")
+                                        }
+                                    }
+                                }
+                                "title" -> if (curTitle.isEmpty()) {
+                                    curTitle = txt.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ').trim()
+                                }
+                            }
+                        }
+                    }
+                    XmlPullParser.END_TAG -> {
+                        if (xpp.name == "programme") {
+                            val cid = curChannelId
+                            if (!cid.isNullOrBlank() && curTitle.isNotEmpty() &&
+                                curStop > pastCutoff && curStart < futureCutoff
+                            ) {
+                                writer.write("P\t$cid\t$curStart\t$curStop\t$curTitle\n")
+                            }
+                            curChannelId = null
+                        }
+                        curTag = ""
+                    }
+                }
+                event = xpp.next()
+            }
+        }
 
         internal fun istDay(ms: Long): Long = Math.floorDiv(ms + IST_OFFSET_MS, DAY_MS)
 

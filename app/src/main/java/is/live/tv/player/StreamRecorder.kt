@@ -14,6 +14,7 @@ import android.os.Looper
 import android.provider.MediaStore
 import `is`.live.tv.data.jio.JioApiClient
 import `is`.live.tv.data.jio.JioClock
+import `is`.live.tv.data.jio.SamsungTvPlusRepository
 import `is`.live.tv.data.model.Channel
 import `is`.live.tv.data.model.StreamPreference
 import `is`.live.tv.data.prefs.SettingsStore
@@ -66,7 +67,19 @@ class StreamRecorder(
         }
     }
 
-    private data class ResolvedHls(val videoUrl: String, val audioUrl: String?)
+    internal data class FetchResult(
+        val finalUrl: String,
+        val bytes: ByteArray?,
+        val code: Int,
+        val error: String?
+    )
+
+    private data class ResolvedHls(
+        val videoUrl: String,
+        val audioUrl: String?,
+        val initialVideoPlaylist: String?,
+        val error: String?
+    )
     private data class RecordTarget(val candidate: PlaybackCandidate, val jioChannelId: String?)
 
     fun isRecording(): Boolean = isRecordingFlag.get()
@@ -85,8 +98,8 @@ class StreamRecorder(
             liveJioToken.set("")
 
             try {
-                val recTarget = resolveRecordableHls(channel, currentCandidate)
-                if (recTarget == null) {
+                val candidates = resolveRecordableHlsCandidates(channel, currentCandidate)
+                if (candidates.isEmpty()) {
                     isRecordingFlag.set(false)
                     val msg = if (currentCandidate is PlaybackCandidate.DirectDashClearKey ||
                         currentCandidate is PlaybackCandidate.DirectDashWidevine
@@ -99,23 +112,46 @@ class StreamRecorder(
                     return@execute
                 }
 
-                val target = recTarget.candidate
-                activeRecordJioId = recTarget.jioChannelId
-                val seedToken = JioApiClient.extractHdneaToken(target.url)
-                    .ifBlank { activeJioTokenSupplier?.invoke().orEmpty() }
-                if (activeRecordJioId != null && seedToken.isNotBlank()) {
-                    liveJioToken.set(seedToken)
+                var selectedTarget: RecordTarget? = null
+                var selectedResolved: ResolvedHls? = null
+                var lastErr: String? = null
+                for (candTarget in candidates) {
+                    if (!isRecordingFlag.get() || Thread.currentThread().isInterrupted) break
+                    activeRecordJioId = candTarget.jioChannelId
+                    val seedToken = JioApiClient.extractHdneaToken(candTarget.candidate.url)
+                        .ifBlank { activeJioTokenSupplier?.invoke().orEmpty() }
+                    if (activeRecordJioId != null && seedToken.isNotBlank()) {
+                        liveJioToken.set(seedToken)
+                    } else {
+                        liveJioToken.set("")
+                    }
+                    val res = resolveVariantPlaylists(
+                        candTarget.candidate.url,
+                        candTarget.candidate.userAgent,
+                        candTarget.candidate.cookie,
+                        candTarget.candidate.headers
+                    )
+                    if (!res.initialVideoPlaylist.isNullOrBlank()) {
+                        selectedTarget = candTarget
+                        selectedResolved = res
+                        break
+                    } else if (!res.error.isNullOrBlank()) {
+                        lastErr = res.error
+                    }
                 }
 
-                val resolved = resolveVariantPlaylists(target.url, target.userAgent, target.cookie, target.headers)
-                val variantUrl = resolved.videoUrl
-                val audioVariantUrl = resolved.audioUrl
-                val initialPlaylist = fetchText(variantUrl, target.userAgent, target.cookie, target.headers)
-                if (initialPlaylist.isNullOrBlank()) {
+                if (selectedTarget == null || selectedResolved == null || selectedResolved.initialVideoPlaylist.isNullOrBlank()) {
                     isRecordingFlag.set(false)
-                    mainHandler.post { listener.onRecordingError("Could not load HLS playlist for ${channel.name}") }
+                    val suffix = if (!lastErr.isNullOrBlank()) " ($lastErr)" else ""
+                    mainHandler.post { listener.onRecordingError("Could not load HLS playlist for ${channel.name}$suffix") }
                     return@execute
                 }
+
+                val target = selectedTarget.candidate
+                activeRecordJioId = selectedTarget.jioChannelId
+                val variantUrl = selectedResolved.videoUrl
+                val audioVariantUrl = selectedResolved.audioUrl
+                val initialPlaylist = selectedResolved.initialVideoPlaylist
                 val isFmp4 = initialPlaylist.contains("#EXT-X-MAP:")
                 val safeName = channel.name.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(32)
                 val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -256,13 +292,21 @@ class StreamRecorder(
         executor.shutdownNow()
     }
 
-    private fun resolveRecordableHls(channel: Channel, currentCandidate: PlaybackCandidate?): RecordTarget? {
+    private fun resolveRecordableHlsCandidates(channel: Channel, currentCandidate: PlaybackCandidate?): List<RecordTarget> {
         val jioId = channel.jioChannelId.ifBlank {
             channel.sources.firstOrNull { it.jioChannelId.isNotBlank() }?.jioChannelId.orEmpty()
         }
+        val out = ArrayList<RecordTarget>()
+        val seenUrls = HashSet<String>()
+        fun addTarget(cand: PlaybackCandidate, explicitJioId: String?) {
+            val u = cand.url.trim()
+            if (u.isEmpty() || !seenUrls.add(u)) return
+            out.add(RecordTarget(cand, explicitJioId))
+        }
+
         if (currentCandidate is PlaybackCandidate.BridgeProxyHls || currentCandidate is PlaybackCandidate.DirectHls) {
             val isJioUrl = currentCandidate.url.contains("jio.com", ignoreCase = true) && jioId.isNotBlank()
-            return RecordTarget(currentCandidate, if (isJioUrl) jioId else null)
+            addTarget(currentCandidate, if (isJioUrl) jioId else null)
         }
 
         val store = settingsStore
@@ -286,7 +330,7 @@ class StreamRecorder(
                     val extra = data.headers.filterKeys {
                         !it.equals("User-Agent", true) && !it.equals("Cookie", true)
                     }
-                    return RecordTarget(
+                    addTarget(
                         PlaybackCandidate.DirectHls(data.streamUrl, ua, cookie, extra, 0, "JioTV"),
                         jioId
                     )
@@ -295,26 +339,7 @@ class StreamRecorder(
             }
         }
 
-        // 2. Try decrypted CNCVerse bridge proxy HLS (skip empty addonBase/rawCncId!)
-        if ((store?.cncVerseEnabled ?: true) && !channel.isCustomPlaylist) {
-            for ((idx, src) in channel.sources.withIndex()) {
-                if (src.addonBase.isBlank() || src.rawCncId.isBlank()) continue
-                try {
-                    val enc = URLEncoder.encode(src.rawCncId, "UTF-8")
-                    val body = fetchText("${src.addonBase}/stream/tv/$enc.json", "cnc-tv/1.0", "")
-                    if (!body.isNullOrBlank()) {
-                        val cands = StreamResolver.parseBridgeStreamResponse(body, idx, src.provider)
-                        val proxy = cands.firstOrNull { it is PlaybackCandidate.BridgeProxyHls }
-                        if (proxy != null) return RecordTarget(proxy, null)
-                        val hls = cands.firstOrNull { it is PlaybackCandidate.DirectHls }
-                        if (hls != null) return RecordTarget(hls, null)
-                    }
-                } catch (_: Exception) {
-                }
-            }
-        }
-
-        // 3. Fallback to any direct HLS in catalog (including custom M3U8 playlists)
+        // 2. Fallback to any direct HLS in catalog (FAST / Zee / Custom M3U8 playlists)
         val fallbackHls = StreamResolver.buildDirectCandidates(
             channel = channel,
             notInPlanIds = store?.notInPlanChannels.orEmpty(),
@@ -323,12 +348,29 @@ class StreamRecorder(
             cncEnabled = store?.cncVerseEnabled ?: true,
             zeeEnabled = store?.zeeRepoEnabled ?: false,
             streamPreference = StreamPreference.HLS_FIRST
-        ).firstOrNull { it is PlaybackCandidate.DirectHls }
-        if (fallbackHls != null) {
-            val isJioUrl = fallbackHls.url.contains("jio.com", ignoreCase = true) && jioId.isNotBlank()
-            return RecordTarget(fallbackHls, if (isJioUrl) jioId else null)
+        ).filterIsInstance<PlaybackCandidate.DirectHls>()
+        for (hls in fallbackHls) {
+            val isJioUrl = hls.url.contains("jio.com", ignoreCase = true) && jioId.isNotBlank()
+            addTarget(hls, if (isJioUrl) jioId else null)
         }
-        return null
+
+        // 3. Try decrypted CNCVerse bridge proxy HLS (skip empty addonBase/rawCncId!)
+        if ((store?.cncVerseEnabled ?: true) && !channel.isCustomPlaylist) {
+            for ((idx, src) in channel.sources.withIndex()) {
+                if (src.addonBase.isBlank() || src.rawCncId.isBlank()) continue
+                try {
+                    val enc = URLEncoder.encode(src.rawCncId, "UTF-8")
+                    val body = fetchText("${src.addonBase}/stream/tv/$enc.json", "cnc-tv/1.0", "")
+                    if (!body.isNullOrBlank()) {
+                        val cands = StreamResolver.parseBridgeStreamResponse(body, idx, src.provider)
+                        cands.filterIsInstance<PlaybackCandidate.BridgeProxyHls>().forEach { addTarget(it, null) }
+                        cands.filterIsInstance<PlaybackCandidate.DirectHls>().forEach { addTarget(it, null) }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return out
     }
 
     private fun refreshJioTokenIfNeeded(force: Boolean = false): Boolean {
@@ -415,13 +457,20 @@ class StreamRecorder(
         var initBytes: ByteArray? = null
         var rawWroteInit = false
         var mediaSeq = 0L
+        var activeVariantUrl = variantUrl
         var firstPassPlaylist = initialPlaylist
         var isFirstPass = true
 
         try {
             while (isRecordingFlag.get() && !Thread.currentThread().isInterrupted) {
                 refreshJioTokenIfNeeded(force = false)
-                val playlist = firstPassPlaylist ?: fetchText(variantUrl, target.userAgent, target.cookie, target.headers)
+                val playlist = firstPassPlaylist ?: run {
+                    val plRes = fetchResult(activeVariantUrl, target.userAgent, target.cookie, target.headers)
+                    if (plRes.bytes != null && plRes.bytes.isNotEmpty()) {
+                        activeVariantUrl = plRes.finalUrl
+                        String(plRes.bytes, Charsets.UTF_8)
+                    } else null
+                }
                 firstPassPlaylist = null
                 if (playlist.isNullOrBlank()) {
                     try {
@@ -437,7 +486,7 @@ class StreamRecorder(
                     val segUrls = lines.asSequence()
                         .map { it.trim() }
                         .filter { it.isNotEmpty() && !it.startsWith("#") }
-                        .map { resolveUrl(variantUrl, it) }
+                        .map { resolveUrl(activeVariantUrl, it) }
                         .toList()
                     if (segUrls.size > 2) {
                         segUrls.dropLast(2).forEach { seen.add(it) }
@@ -462,7 +511,7 @@ class StreamRecorder(
                         line.startsWith("#EXT-X-MAP:") -> {
                             val mapUri = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.get(1)
                             if (!mapUri.isNullOrBlank() && initBytes == null) {
-                                initBytes = fetchBytes(resolveUrl(variantUrl, mapUri), target.userAgent, target.cookie, target.headers)
+                                initBytes = fetchBytes(resolveUrl(activeVariantUrl, mapUri), target.userAgent, target.cookie, target.headers)
                             }
                         }
                         line.startsWith("#EXT-X-KEY:") -> {
@@ -474,7 +523,7 @@ class StreamRecorder(
                             }
                         }
                         line.isNotEmpty() && !line.startsWith("#") -> {
-                            val segUrl = resolveUrl(variantUrl, line)
+                            val segUrl = resolveUrl(activeVariantUrl, line)
                             if (segUrl !in seen) {
                                 seen.add(segUrl)
                                 while (seen.size > 500) {
@@ -484,7 +533,7 @@ class StreamRecorder(
                                 var bytes = fetchBytes(segUrl, target.userAgent, target.cookie, target.headers)
                                 if (bytes != null && bytes.isNotEmpty()) {
                                     if (currentKeyMethod == "AES-128" && !currentKeyUri.isNullOrBlank()) {
-                                        val absKeyUrl = resolveUrl(variantUrl, currentKeyUri!!)
+                                        val absKeyUrl = resolveUrl(activeVariantUrl, currentKeyUri!!)
                                         if (cachedKeyUrl != absKeyUrl || cachedKeyBytes == null) {
                                             cachedKeyBytes = fetchBytes(absKeyUrl, target.userAgent, target.cookie, target.headers)
                                             cachedKeyUrl = absKeyUrl
@@ -659,6 +708,8 @@ class StreamRecorder(
         val seenVideo = LinkedHashSet<String>()
         val seenAudio = LinkedHashSet<String>()
         var firstPass = true
+        var activeVideoUrl = videoPlaylistUrl
+        var activeAudioUrl = audioPlaylistUrl
         var firstVideoPl = initialVideoPlaylist
         var totalSamples = 0L
         var videoPtsOffsetUs = 0L
@@ -667,9 +718,19 @@ class StreamRecorder(
         try {
             while (isRecordingFlag.get() && !Thread.currentThread().isInterrupted) {
                 refreshJioTokenIfNeeded(force = false)
-                val vPl = firstVideoPl ?: fetchText(videoPlaylistUrl, target.userAgent, target.cookie, target.headers)
+                val vPl = firstVideoPl ?: run {
+                    val vRes = fetchResult(activeVideoUrl, target.userAgent, target.cookie, target.headers)
+                    if (vRes.bytes != null && vRes.bytes.isNotEmpty()) {
+                        activeVideoUrl = vRes.finalUrl
+                        String(vRes.bytes, Charsets.UTF_8)
+                    } else null
+                }
                 firstVideoPl = null
-                val aPl = fetchText(audioPlaylistUrl, target.userAgent, target.cookie, target.headers)
+                val aRes = fetchResult(activeAudioUrl, target.userAgent, target.cookie, target.headers)
+                val aPl = if (aRes.bytes != null && aRes.bytes.isNotEmpty()) {
+                    activeAudioUrl = aRes.finalUrl
+                    String(aRes.bytes, Charsets.UTF_8)
+                } else null
                 if (vPl.isNullOrBlank() || aPl.isNullOrBlank()) {
                     try {
                         Thread.sleep(1000)
@@ -679,8 +740,8 @@ class StreamRecorder(
                     continue
                 }
 
-                val vSegs = parseSegments(videoPlaylistUrl, vPl)
-                val aSegs = parseSegments(audioPlaylistUrl, aPl)
+                val vSegs = parseSegments(activeVideoUrl, vPl)
+                val aSegs = parseSegments(activeAudioUrl, aPl)
                 if (vSegs.initUrl != null && vInitBytes == null) {
                     vInitBytes = fetchBytes(vSegs.initUrl, target.userAgent, target.cookie, target.headers)
                 }
@@ -862,46 +923,132 @@ class StreamRecorder(
         cookie: String,
         headers: Map<String, String>
     ): ResolvedHls {
-        val text = fetchText(masterUrl, ua, cookie, headers) ?: return ResolvedHls(masterUrl, null)
-        if (!text.contains("#EXT-X-STREAM-INF")) return ResolvedHls(masterUrl, null)
-
-        var bestBw = -1L
-        var bestUrl = masterUrl
-        var bestAudioGroup: String? = null
-        val audioGroups = HashMap<String, String>()
-        val lines = text.lines()
-
-        for (raw in lines) {
-            val l = raw.trim()
-            if (l.startsWith("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO")) {
-                val grp = Regex("""GROUP-ID="([^"]+)"""").find(l)?.groupValues?.get(1)
-                val uri = Regex("""URI="([^"]+)"""").find(l)?.groupValues?.get(1)
-                val isDefault = l.contains("DEFAULT=YES")
-                if (!grp.isNullOrBlank() && !uri.isNullOrBlank() && (isDefault || grp !in audioGroups)) {
-                    audioGroups[grp] = resolveUrl(masterUrl, uri)
-                }
-            }
+        val masterRes = fetchResult(masterUrl, ua, cookie, headers)
+        val masterBytes = masterRes.bytes
+        if (masterBytes == null || masterBytes.isEmpty()) {
+            return ResolvedHls(masterRes.finalUrl, null, null, masterRes.error ?: "empty response")
+        }
+        val text = String(masterBytes, Charsets.UTF_8)
+        if (!text.contains("#EXTM3U", ignoreCase = true)) {
+            return ResolvedHls(masterRes.finalUrl, null, null, "not an HLS playlist")
+        }
+        // Already a media playlist — reuse fetched body and keep final redirected URL.
+        if (!text.contains("#EXT-X-STREAM-INF")) {
+            return ResolvedHls(masterRes.finalUrl, null, text, null)
         }
 
-        for (i in lines.indices) {
-            val l = lines[i].trim()
-            if (l.startsWith("#EXT-X-STREAM-INF")) {
-                val bw = Regex("""BANDWIDTH=(\d+)""").find(l)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                val audioGrp = Regex("""AUDIO="([^"]+)"""").find(l)?.groupValues?.get(1)
-                val next = lines.drop(i + 1).firstOrNull { it.trim().isNotEmpty() && !it.trim().startsWith("#") }?.trim()
-                if (next != null && bw >= bestBw) {
-                    bestBw = bw
-                    bestUrl = resolveUrl(masterUrl, next)
-                    bestAudioGroup = audioGrp
-                }
-            }
+        val (bestUrl, audioUrl) = pickVariantsFromMaster(masterRes.finalUrl, text)
+        val variantRes = fetchResult(bestUrl, ua, cookie, headers)
+        val variantBytes = variantRes.bytes
+        if (variantBytes == null || variantBytes.isEmpty()) {
+            return ResolvedHls(variantRes.finalUrl, audioUrl, null, variantRes.error ?: "variant fetch failed")
         }
-        return ResolvedHls(bestUrl, bestAudioGroup?.let { audioGroups[it] })
+        val variantText = String(variantBytes, Charsets.UTF_8)
+        if (!variantText.contains("#EXTM3U", ignoreCase = true)) {
+            return ResolvedHls(variantRes.finalUrl, audioUrl, null, "variant is not an HLS playlist")
+        }
+        return ResolvedHls(variantRes.finalUrl, audioUrl, variantText, null)
     }
 
-    private fun resolveUrl(baseUrl: String, ref: String): String =
-        if (ref.startsWith("http://") || ref.startsWith("https://")) ref
-        else URL(URL(baseUrl), ref).toString()
+    private fun fetchText(
+        url: String,
+        ua: String,
+        cookie: String,
+        headers: Map<String, String> = emptyMap()
+    ): String? =
+        fetchBytes(url, ua, cookie, headers)?.let { String(it, Charsets.UTF_8) }
+
+    private fun fetchBytes(
+        url: String,
+        ua: String,
+        cookie: String,
+        headers: Map<String, String> = emptyMap(),
+        allowTokenRetry: Boolean = true
+    ): ByteArray? = fetchResult(url, ua, cookie, headers, allowTokenRetry).bytes
+
+    private fun fetchResult(
+        url: String,
+        ua: String,
+        cookie: String,
+        headers: Map<String, String> = emptyMap(),
+        allowTokenRetry: Boolean = true
+    ): FetchResult {
+        val cachedRedirect = SamsungTvPlusRepository.getCachedResolvedUrl(url)
+        if (cachedRedirect != null && cachedRedirect != url) {
+            val fast = fetchResultFollowingRedirects(cachedRedirect, ua, cookie, headers, allowTokenRetry, url)
+            if (fast.bytes != null && fast.bytes.isNotEmpty()) return fast
+        }
+        return fetchResultFollowingRedirects(url, ua, cookie, headers, allowTokenRetry, url)
+    }
+
+    private fun fetchResultFollowingRedirects(
+        startUrl: String,
+        ua: String,
+        cookie: String,
+        headers: Map<String, String>,
+        allowTokenRetry: Boolean,
+        originalUrlForTokenRetry: String
+    ): FetchResult {
+        var currentUrl = rewriteJioUrlAndCookie(startUrl, cookie).first
+        var currentCookie = rewriteJioUrlAndCookie(startUrl, cookie).second
+        var lastCode = 0
+        for (hop in 0..MAX_REDIRECT_HOPS) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8_000
+                    readTimeout = 10_000
+                    instanceFollowRedirects = false
+                    setRequestProperty("User-Agent", ua.ifBlank { StreamResolver.JTV_DEFAULT_UA })
+                    if (currentCookie.isNotBlank()) setRequestProperty("Cookie", currentCookie)
+                    headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                }
+                val code = conn.responseCode
+                lastCode = code
+                if (code in 300..399) {
+                    val location = conn.getHeaderField("Location")?.trim()
+                    if (location.isNullOrEmpty()) {
+                        return FetchResult(currentUrl, null, code, "HTTP $code redirect missing Location")
+                    }
+                    val nextUrl = resolveUrl(currentUrl, location)
+                    val rewritten = rewriteJioUrlAndCookie(nextUrl, currentCookie)
+                    currentUrl = rewritten.first
+                    currentCookie = rewritten.second
+                    continue
+                }
+                val finalUrl = conn.url?.toString()?.takeIf { it.isNotBlank() } ?: currentUrl
+                if (code in 200..299) {
+                    val data = conn.inputStream.use { it.readBytes() }
+                    return FetchResult(finalUrl, data, code, null)
+                }
+                if (code == 403 && allowTokenRetry && activeRecordJioId != null &&
+                    finalUrl.contains("jio.com", ignoreCase = true)
+                ) {
+                    conn.disconnect()
+                    conn = null
+                    if (refreshJioTokenIfNeeded(force = true)) {
+                        return fetchResultFollowingRedirects(
+                            originalUrlForTokenRetry,
+                            ua,
+                            cookie,
+                            headers,
+                            allowTokenRetry = false,
+                            originalUrlForTokenRetry = originalUrlForTokenRetry
+                        )
+                    }
+                }
+                return FetchResult(finalUrl, null, code, "HTTP $code")
+            } catch (e: Exception) {
+                return FetchResult(currentUrl, null, lastCode, e.javaClass.simpleName + (e.message?.let { ": $it" } ?: ""))
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return FetchResult(currentUrl, null, lastCode, "too many redirects")
+    }
 
     private fun openVideoOutput(fileName: String, mimeType: String): Triple<OutputStream, String, android.net.Uri?> {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -942,54 +1089,6 @@ class StreamRecorder(
         return Triple(FileOutputStream(appOutFile), appOutFile.absolutePath, null)
     }
 
-    private fun fetchText(
-        url: String,
-        ua: String,
-        cookie: String,
-        headers: Map<String, String> = emptyMap()
-    ): String? =
-        fetchBytes(url, ua, cookie, headers)?.let { String(it, Charsets.UTF_8) }
-
-    private fun fetchBytes(
-        url: String,
-        ua: String,
-        cookie: String,
-        headers: Map<String, String> = emptyMap(),
-        allowTokenRetry: Boolean = true
-    ): ByteArray? {
-        val (reqUrl, reqCookie) = rewriteJioUrlAndCookie(url, cookie)
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(reqUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 8_000
-                readTimeout = 10_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", ua.ifBlank { StreamResolver.JTV_DEFAULT_UA })
-                if (reqCookie.isNotBlank()) setRequestProperty("Cookie", reqCookie)
-                headers.forEach { (k, v) -> setRequestProperty(k, v) }
-            }
-            val code = conn.responseCode
-            if (code in 200..299) {
-                conn.inputStream.use { it.readBytes() }
-            } else if (code == 403 && allowTokenRetry && activeRecordJioId != null &&
-                reqUrl.contains("jio.com", ignoreCase = true)
-            ) {
-                conn.disconnect()
-                conn = null
-                if (refreshJioTokenIfNeeded(force = true)) {
-                    fetchBytes(url, ua, cookie, headers, allowTokenRetry = false)
-                } else null
-            } else null
-        } catch (_: Exception) {
-            null
-        } finally {
-            try {
-                conn?.disconnect()
-            } catch (_: Exception) {
-            }
-        }
-    }
-
     private fun decryptAes128(data: ByteArray, key: ByteArray, ivHex: String?, seq: Long): ByteArray? {
         return try {
             val iv = if (!ivHex.isNullOrBlank()) {
@@ -1003,6 +1102,51 @@ class StreamRecorder(
             cipher.doFinal(data)
         } catch (_: Exception) {
             null
+        }
+    }
+
+    companion object {
+        private const val MAX_REDIRECT_HOPS = 6
+
+        internal fun resolveUrl(baseUrl: String, ref: String): String {
+            val trimmed = ref.trim()
+            if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) return trimmed
+            return URL(URL(baseUrl), trimmed).toString()
+        }
+
+        internal fun pickVariantsFromMaster(baseUrl: String, text: String): Pair<String, String?> {
+            var bestBw = -1L
+            var bestUrl = baseUrl
+            var bestAudioGroup: String? = null
+            val audioGroups = HashMap<String, String>()
+            val lines = text.lines()
+
+            for (raw in lines) {
+                val l = raw.trim()
+                if (l.startsWith("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO")) {
+                    val grp = Regex("""GROUP-ID="([^"]+)"""").find(l)?.groupValues?.get(1)
+                    val uri = Regex("""URI="([^"]+)"""").find(l)?.groupValues?.get(1)
+                    val isDefault = l.contains("DEFAULT=YES")
+                    if (!grp.isNullOrBlank() && !uri.isNullOrBlank() && (isDefault || grp !in audioGroups)) {
+                        audioGroups[grp] = resolveUrl(baseUrl, uri)
+                    }
+                }
+            }
+
+            for (i in lines.indices) {
+                val l = lines[i].trim()
+                if (l.startsWith("#EXT-X-STREAM-INF")) {
+                    val bw = Regex("""BANDWIDTH=(\d+)""").find(l)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                    val audioGrp = Regex("""AUDIO="([^"]+)"""").find(l)?.groupValues?.get(1)
+                    val next = lines.drop(i + 1).firstOrNull { it.trim().isNotEmpty() && !it.trim().startsWith("#") }?.trim()
+                    if (next != null && bw >= bestBw) {
+                        bestBw = bw
+                        bestUrl = resolveUrl(baseUrl, next)
+                        bestAudioGroup = audioGrp
+                    }
+                }
+            }
+            return bestUrl to bestAudioGroup?.let { audioGroups[it] }
         }
     }
 }

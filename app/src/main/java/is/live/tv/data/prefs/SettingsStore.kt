@@ -6,6 +6,7 @@ import android.util.Base64
 import `is`.live.tv.data.jio.JioAuthData
 import `is`.live.tv.data.model.AspectMode
 import `is`.live.tv.data.model.BufferPreset
+import `is`.live.tv.data.model.ChannelNumbering
 import `is`.live.tv.data.model.LiveEdgeOffset
 import `is`.live.tv.data.model.PlaylistConfig
 import `is`.live.tv.data.model.RefreshInterval
@@ -155,8 +156,22 @@ class SettingsStore(context: Context) {
         set(value) = prefs.edit().putString(KEY_SUBTITLE_EDGE, value.name).apply()
 
     var useStbNumbers: Boolean
-        get() = prefs.getBoolean(KEY_USE_STB_NUMBERS, false)
-        set(value) = prefs.edit().putBoolean(KEY_USE_STB_NUMBERS, value).apply()
+        get() = channelNumbering == ChannelNumbering.JIO_STB
+        set(value) {
+            channelNumbering = if (value) ChannelNumbering.JIO_STB else ChannelNumbering.JIO_ID
+        }
+
+    var channelNumbering: ChannelNumbering
+        get() = ChannelNumbering.fromName(
+            prefs.getString(KEY_CHANNEL_NUMBERING, null),
+            legacyUseStb = prefs.getBoolean(KEY_USE_STB_NUMBERS, false)
+        )
+        set(value) {
+            prefs.edit()
+                .putString(KEY_CHANNEL_NUMBERING, value.name)
+                .putBoolean(KEY_USE_STB_NUMBERS, value == ChannelNumbering.JIO_STB)
+                .apply()
+        }
 
     var cachedCategories: List<String>
         get() {
@@ -227,6 +242,10 @@ class SettingsStore(context: Context) {
         get() = StreamPreference.fromName(prefs.getString(KEY_STREAM_PREFERENCE, null))
         set(value) = prefs.edit().putString(KEY_STREAM_PREFERENCE, value.name).apply()
 
+    var useTextureView: Boolean
+        get() = prefs.getBoolean(KEY_USE_TEXTURE_VIEW, false)
+        set(value) = prefs.edit().putBoolean(KEY_USE_TEXTURE_VIEW, value).apply()
+
     var jioTvEnabled: Boolean
         get() = prefs.getBoolean(KEY_SRC_JIOTV_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_SRC_JIOTV_ENABLED, value).apply()
@@ -234,6 +253,34 @@ class SettingsStore(context: Context) {
     var cncVerseEnabled: Boolean
         get() = prefs.getBoolean(KEY_SRC_CNC_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_SRC_CNC_ENABLED, value).apply()
+
+    var cncHideUnavailable: Boolean
+        get() = prefs.getBoolean(KEY_CNC_HIDE_UNAVAILABLE, false)
+        set(value) = prefs.edit().putBoolean(KEY_CNC_HIDE_UNAVAILABLE, value).apply()
+
+    var sourceOrder: List<String>
+        get() {
+            val raw = prefs.getString(KEY_SOURCE_ORDER, null) ?: return DEFAULT_SOURCE_ORDER
+            return try {
+                val arr = JSONArray(raw)
+                val parsed = buildList(arr.length()) {
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i, "").trim()
+                        if (s.isNotEmpty()) add(s)
+                    }
+                }
+                val valid = DEFAULT_SOURCE_ORDER.toSet()
+                val kept = parsed.filter { it in valid }.distinct()
+                kept + DEFAULT_SOURCE_ORDER.filterNot { it in kept }
+            } catch (_: Exception) {
+                DEFAULT_SOURCE_ORDER
+            }
+        }
+        set(value) {
+            val arr = JSONArray()
+            value.distinct().forEach { arr.put(it) }
+            prefs.edit().putString(KEY_SOURCE_ORDER, arr.toString()).apply()
+        }
 
     var zeeRepoEnabled: Boolean
         get() = prefs.getBoolean(KEY_SRC_ZEE_ENABLED, true)
@@ -506,6 +553,7 @@ class SettingsStore(context: Context) {
         private const val KEY_SUBTITLE_BG = "subtitle_bg"
         private const val KEY_SUBTITLE_EDGE = "subtitle_edge"
         private const val KEY_USE_STB_NUMBERS = "use_stb_numbers"
+        private const val KEY_CHANNEL_NUMBERING = "channel_numbering_mode"
         private const val KEY_CACHED_CATEGORIES = "cached_categories"
         private const val KEY_VISIBLE_BANNER_BUTTONS = "visible_banner_buttons"
         private const val KEY_BANNER_BUTTON_ORDER = "banner_button_order"
@@ -541,9 +589,32 @@ class SettingsStore(context: Context) {
         private const val KEY_PREFERRED_AUDIO_LANG = "preferred_audio_lang"
         private const val KEY_BUFFER_PRESET = "buffer_preset"
         private const val KEY_STREAM_PREFERENCE = "stream_preference"
+        private const val KEY_USE_TEXTURE_VIEW = "use_texture_view"
         private const val KEY_SRC_JIOTV_ENABLED = "src_jiotv_enabled"
         private const val KEY_SRC_CNC_ENABLED = "src_cnc_enabled"
+        private const val KEY_CNC_HIDE_UNAVAILABLE = "cnc_hide_unavailable"
+        private const val KEY_SOURCE_ORDER = "source_order"
         private const val KEY_SRC_ZEE_ENABLED = "src_zee_enabled"
+        val DEFAULT_SOURCE_ORDER = listOf(
+            "JioTV",
+            "ZeeRepo",
+            "SamsungTV+",
+            "XiaomiTV+",
+            "TCLPlus",
+            "PublicIPTV",
+            "Custom",
+            "CNCVerse"
+        )
+        val SOURCE_ORDER_LABELS = mapOf(
+            "JioTV" to "JioTV Account (Official)",
+            "ZeeRepo" to "Zee Repository",
+            "SamsungTV+" to "Samsung TV+",
+            "XiaomiTV+" to "Xiaomi TV+",
+            "TCLPlus" to "TCL Channel",
+            "PublicIPTV" to "Public IPTV (iptv-org)",
+            "Custom" to "Custom Playlists (M3U)",
+            "CNCVerse" to "CNCVerse Addon"
+        )
         private const val KEY_HIDE_NOT_IN_PLAN = "hide_not_in_plan"
         private const val KEY_CUSTOM_PLAYLISTS = "custom_playlists"
         private const val KEY_ASPECT_MODE = "aspect_mode"

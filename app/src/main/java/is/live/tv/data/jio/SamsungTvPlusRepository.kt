@@ -121,13 +121,14 @@ object SamsungTvPlusRepository {
     fun loadChannels(
         cacheDir: File,
         region: String = DEFAULT_REGION,
-        forceNetwork: Boolean = false
+        forceNetwork: Boolean = false,
+        cacheOnly: Boolean = false
     ): List<Channel> {
         val cacheFile = File(cacheDir, CACHE_FILE)
         val stale = !cacheFile.exists() || cacheFile.length() == 0L ||
             (System.currentTimeMillis() - cacheFile.lastModified()) > CACHE_TTL_MS
 
-        val jsonText: String = if (forceNetwork || stale) {
+        val jsonText: String = if (!cacheOnly && (forceNetwork || stale)) {
             downloadCatalogJson()?.also { text ->
                 try {
                     ZeeRepository.writeFileAtomically(cacheFile, text)

@@ -14,12 +14,43 @@ object ChannelClassifier {
     private val PAREN_REGION_REGEX = Regex("\\s*\\([A-Z0-9]{2,6}\\)\\s*$", RegexOption.IGNORE_CASE)
     private val BRACKET_TAG_REGEX = Regex("\\s*\\[[^\\]]+\\]")
     private val RES_TAG_REGEX = Regex("\\s*\\((?:4k|uhd|fhd|hd|sd|\\d{3,4}p)\\)", RegexOption.IGNORE_CASE)
+    private val SEO_LIVE_SUFFIX_REGEX = Regex("\\s*:\\s*free\\s+live\\b.*$", RegexOption.IGNORE_CASE)
+    private val TRAILING_DEVANAGARI_BRAND_REGEX = Regex("\\s+[\\u0900-\\u097F].*$")
+
+    private val LANGUAGE_ALIASES: Map<String, String> = mapOf(
+        "hi" to "Hindi", "hin" to "Hindi", "hindi" to "Hindi",
+        "en" to "English", "eng" to "English", "english" to "English",
+        "ta" to "Tamil", "tam" to "Tamil", "tamil" to "Tamil",
+        "te" to "Telugu", "tel" to "Telugu", "telugu" to "Telugu",
+        "kn" to "Kannada", "kan" to "Kannada", "kannada" to "Kannada", "kanada" to "Kannada",
+        "ml" to "Malayalam", "mal" to "Malayalam", "malayalam" to "Malayalam",
+        "mr" to "Marathi", "mar" to "Marathi", "marathi" to "Marathi", "maratha language" to "Marathi", "maratha" to "Marathi",
+        "gu" to "Gujarati", "guj" to "Gujarati", "gujarati" to "Gujarati",
+        "bn" to "Bengali", "ben" to "Bengali", "bengali" to "Bengali", "bangla" to "Bengali",
+        "pa" to "Punjabi", "pan" to "Punjabi", "punjabi" to "Punjabi", "panjabi" to "Punjabi",
+        "or" to "Odia", "ori" to "Odia", "odia" to "Odia", "oriya" to "Odia",
+        "as" to "Assamese", "asm" to "Assamese", "assamese" to "Assamese",
+        "ur" to "Urdu", "urd" to "Urdu", "urdu" to "Urdu",
+        "bho" to "Bhojpuri", "bhojpuri" to "Bhojpuri",
+        "ne" to "Nepali", "nepali" to "Nepali",
+        "fr" to "French", "fra" to "French", "french" to "French",
+        "es" to "Spanish", "spa" to "Spanish", "spanish" to "Spanish",
+        "de" to "German", "deu" to "German", "german" to "German",
+        "it" to "Italian", "ita" to "Italian", "italian" to "Italian",
+        "pt" to "Portuguese", "por" to "Portuguese", "portuguese" to "Portuguese",
+        "ja" to "Japanese", "jpn" to "Japanese", "japanese" to "Japanese",
+        "ko" to "Korean", "kor" to "Korean", "korean" to "Korean",
+        "ar" to "Arabic", "ara" to "Arabic", "arabic" to "Arabic",
+        "ru" to "Russian", "rus" to "Russian", "russian" to "Russian",
+        "tr" to "Turkish", "tur" to "Turkish", "turkish" to "Turkish",
+        "tl" to "Filipino", "fil" to "Filipino", "filipino" to "Filipino", "tagalog" to "Filipino"
+    )
 
     private val CATEGORY_OVERRIDE_RULES: List<Pair<Regex, String>> = listOf(
         // Kids / Animation (checked early so e.g. Animax/Naruto move out of Entertainment)
         Regex("\\b(animax|naruto|anime|cartoon|nick\\b|nickelodeon|pogo|disney|hungama|sonic\\b|chutti|chintu|kochu|kushi|baby shark|hooray|powerkids|kiddo|epic kids|green gold|jungle book|mr\\.?\\s*bean animated|cbbc|ducktv|sony yay)\\b") to "Kids",
         // Business news before general news
-        Regex("\\b(cnbc|zee business|et now|ndtv profit|bloomberg|yahoo finance|market|r business|business)\\b") to "Business",
+        Regex("\\b(cnbc|zee\\s*biz|zee business|et now|ndtv profit|bloomberg|yahoo finance|market|r business|business)\\b") to "Business",
         // News & talk/current affairs
         Regex("\\b(news|aaj\\s*tak|abp\\b|india tv|zee 24|tv9|ndtv|wion|cnn|bbc\\s*(?:news|world)|republic|times now|mirror now|al\\s*jazeera|euronews|france\\s*24|lallantop|aap ki adalat|samachar|khabar|seithigal|thanthi|puthiya|malai murasu|asianet suvarna|suvarna news|kalinga|kanak|otv\\b|prameya|sakshi|ntv\\b|v6\\b|sansad tv|dd news|dd india|firstpost|rt india|dw\\b)\\b") to "News",
         // Comedy
@@ -40,15 +71,19 @@ object ChannelClassifier {
 
     private val LANGUAGE_HINT_RULES: List<Pair<Regex, List<String>>> = listOf(
         Regex("\\b(animax|naruto|nhk world|nhk\\b|japanese|j-?pop)\\b") to listOf("Japanese", "English"),
-        Regex("\\b(korean tv|cj enm|smtown|k-?pop|k-?music|k-?reality|k-?food|arirang|kbs\\b|rakuten viki|yg tv)\\b") to listOf("Korean", "English"),
-        Regex("\\b(tv5\\s*monde|france\\s*24)\\b") to listOf("French", "English"),
+        Regex("\\b(korean tv|cj enm|smtown|k-?pop|k-?music|k-?reality|k-?food|arirang|kbs\\b|rakuten viki|yg tv)\\b") to listOf("Korean"),
+        Regex("\\b(tv5\\s*monde|france\\s*24)\\b") to listOf("French"),
+        Regex("\\b(en\\s*espa[nñ]ol|nuevo\\s*latino|siempre\\s*latino|powernation\\s*spanish|\\bspanish\\b|\\bespa[nñ]ol\\b|telemundo|univision|azteca|estrella)\\b") to listOf("Spanish"),
+        Regex("\\b(movieitaly|\\bitaliano?\\b|rai\\s+news|mediaset)\\b") to listOf("Italian"),
+        Regex("\\b(abante\\s*teleradyo|teleradyo|tagalog|pinoy|filipino)\\b") to listOf("Filipino"),
+        Regex("\\b(cartoon-tv-por|\\bportugu[eê]s\\b|\\bbrasil\\b)\\b") to listOf("Portuguese"),
+        Regex("\\b(24\\s*ghanta|bengali|bangla|jalsha|ananda|aath|kolkata|rupashi|sangeet bangla)\\b") to listOf("Bengali"),
+        Regex("\\b(24\\s*kalak|gujarati|gujarat|asmita|girnar|sandesh|mantavya|vande gujarat|bajar)\\b") to listOf("Gujarati"),
         Regex("\\b(tamil|tamizh|thirai|seithigal|thanthi|puthiya|malai murasu|thalaivar|kalaignar|jaya|polimer|vijay\\b|adithya|sun tv|sun music|ktv\\b|chutti)\\b") to listOf("Tamil"),
-        Regex("\\b(telugu|cinemalu|maa\\b|etv\\b|gemini|sakshi|ntv\\b|abn\\b|v6\\b|t news|t sat|kushi)\\b") to listOf("Telugu"),
-        Regex("\\b(kannada|suvarna|udaya|chandana|siri\\b|chintu|public tv|power tv|vistara)\\b") to listOf("Kannada"),
+        Regex("\\b(telugu|cinemalu|maa\\b|etv\\b|gemini|sakshi|ntv\\b|abn\\b|v6\\b|t news|t sat|kushi|prime\\s*9)\\b") to listOf("Telugu"),
+        Regex("\\b(kannada|kanada|suvarna|udaya|chandana|siri\\b|chintu|public tv|power tv|vistara)\\b") to listOf("Kannada"),
         Regex("\\b(malayalam|keralam|asianet|mazhavil|manorama|kairali|mathrubhumi|surya|amrita|kaumudy|kochu|safari tv|reporter tv|janam)\\b") to listOf("Malayalam"),
-        Regex("\\b(marathi|pravah|majha|taas|saam|lokshahi|pudhari|talkies|jhakaas|gomantak)\\b") to listOf("Marathi"),
-        Regex("\\b(bengali|bangla|jalsha|ananda|ghanta|aath|kolkata|rupashi|sangeet bangla)\\b") to listOf("Bengali"),
-        Regex("\\b(gujarati|gujarat|asmita|girnar|kalak|sandesh|mantavya|vande gujarat|bajar)\\b") to listOf("Gujarati"),
+        Regex("\\b(marathi|maratha|pravah|majha|taas|saam|lokshahi|pudhari|talkies|jhakaas|gomantak)\\b") to listOf("Marathi"),
         Regex("\\b(punjabi|panjab|punjab|sanjha|ptc\\b|tashan|pitaara|balle balle|gtc news|gurbani)\\b") to listOf("Punjabi"),
         Regex("\\b(odia|oriya|kalinga|kanak|tarang|sarthak|otv\\b|prameya|alankar|sidharth)\\b") to listOf("Odia"),
         Regex("\\b(bhojpuri|biskope|mahua|anjan|oscar movies)\\b") to listOf("Bhojpuri"),
@@ -56,11 +91,28 @@ object ChannelClassifier {
         Regex("\\b(urdu|kashir|munsif|salaam|tehzeeb)\\b") to listOf("Urdu"),
         Regex("\\b(nepali|nepal)\\b") to listOf("Nepali"),
         Regex("\\b(haryanvi)\\b") to listOf("Haryanvi"),
-        Regex("\\b(aaj\\s*tak|abp news|zee news|zee business|zee cinema|zee tv|zee bharat|zee bollywood|zee classic|zee action|zee cine classic|zee horror|zee comedy|zee dil se|india tv|india daily|tv9 bharatvarsh|news18 india|news 18 up|news 18 madhya|news 18 uttarakhand|news 18 rajasthan|news 18 bihar|news state|times now navbharat|ndtv india|republic bharat|news nation|good news today|news24|cnbc awaaz|et now swadesh|lallantop|sansani|crime tak|bollyflix|bollygold|b4u|9xm|9x jalwa|music india|epic bharat|epic tv|dishoom|hollywood desi|bhakti|dharma|divya|aastha|sanskar|satsang|shemaroo|sony pal|sony sab|sony max|sony wah|colors rishtey|star plus|star bharat|star utsav|star gold|and\\s*tv|&tv|&pictures|hindi)\\b") to listOf("Hindi")
+        Regex("\\b(aaj\\s*tak|abp news|zee news|zee\\s*biz|zee business|zee cinema|zee tv|zee bharat|zee bollywood|zee classic|zee action|zee cine classic|zee horror|zee comedy|zee dil se|india tv|india daily|tv9 bharatvarsh|news18 india|news 18 up|news 18 madhya|news 18 uttarakhand|news 18 rajasthan|news 18 bihar|news state|times now navbharat|ndtv india|republic bharat|news nation|good news today|news24|news 24 mp|cnbc awaaz|et now swadesh|amar ujala|lallantop|sansani|crime tak|bollyflix|bollygold|b4u|9xm|9x jalwa|music india|epic bharat|epic tv|dishoom|hollywood desi|bhakti|dharma|divya|aastha|sanskar|satsang|shemaroo|sony pal|sony sab|sony max|sony wah|colors rishtey|star plus|star bharat|star utsav|star gold|and\\s*tv|&tv|&pictures|atrangii|q\\s*kahaniyan|comedy\\s*tadka|power\\s*kids|jungle\\s*book|green\\s*gold|alright!\\s*tv|hindi)\\b") to listOf("Hindi")
     )
 
+    private val NON_ENGLISH_OVERRIDE_LANGS = setOf(
+        "Bengali", "Gujarati", "Tamil", "Telugu", "Kannada", "Malayalam",
+        "Marathi", "Punjabi", "Odia", "Bhojpuri", "Assamese", "Urdu",
+        "Nepali", "Haryanvi", "French", "Spanish", "Italian", "Portuguese",
+        "Filipino", "Korean", "Japanese", "German", "Arabic", "Russian", "Turkish"
+    )
+
+    fun normalizeLanguage(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val low = trimmed.lowercase().replace(Regex("\\s+"), " ")
+        LANGUAGE_ALIASES[low]?.let { return it }
+        return if (low == "in" || low == "others" || low == "unknown" || low == "und") "" else trimmed
+    }
+
     fun cleanSourceTitle(raw: String): String =
-        raw.replace(BRACKET_TAG_REGEX, "")
+        raw.replace(SEO_LIVE_SUFFIX_REGEX, "")
+            .replace(TRAILING_DEVANAGARI_BRAND_REGEX, "")
+            .replace(BRACKET_TAG_REGEX, "")
             .replace(RES_TAG_REGEX, "")
             .replace(GEO_SUFFIX_REGEX, "")
             .replace(PAREN_REGION_REGEX, "")
@@ -93,19 +145,31 @@ object ChannelClassifier {
     fun refineLanguages(name: String, rawCategory: String, existingLanguages: List<String>): List<String> {
         val n = name.lowercase()
         val combined = "$n ${rawCategory.lowercase()}"
-        val cleanedExisting = existingLanguages.filter { it.isNotBlank() && !it.equals("Others", true) }
+        val cleanedExisting = existingLanguages
+            .map { normalizeLanguage(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
 
-        // Specific multi-language / foreign tags take priority when source defaulted to English/Others
+        // Specific channel-name / regional / foreign hints override generic "English" or wrong fallback tags.
         for ((regex, langs) in LANGUAGE_HINT_RULES) {
             if (regex.containsMatchIn(combined)) {
+                val primary = langs.first()
                 val isDefaultOnly = cleanedExisting.isEmpty() ||
-                    (cleanedExisting.size == 1 && (cleanedExisting[0].equals("English", true) || cleanedExisting[0].equals("IN", true)))
-                if (isDefaultOnly || langs.first() in listOf("Japanese", "Korean", "French")) {
-                    return (langs + cleanedExisting.filterNot { it.equals("IN", true) }).distinct()
+                    (cleanedExisting.size == 1 && cleanedExisting[0].equals("English", true))
+                if (isDefaultOnly) {
+                    return langs
                 }
+                if (primary in NON_ENGLISH_OVERRIDE_LANGS) {
+                    // Drop bogus "English" fallback attached by FAST APIs to non-English channels.
+                    return langs
+                }
+                if (primary == "Hindi" && cleanedExisting.contains("English") && cleanedExisting.size == 1) {
+                    return langs
+                }
+                return (langs + cleanedExisting).distinct()
             }
         }
-        if (cleanedExisting.isNotEmpty() && !(cleanedExisting.size == 1 && cleanedExisting[0].equals("IN", true))) {
+        if (cleanedExisting.isNotEmpty()) {
             return cleanedExisting
         }
         val catLow = rawCategory.lowercase()

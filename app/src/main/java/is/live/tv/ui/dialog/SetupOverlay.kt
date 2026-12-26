@@ -211,8 +211,8 @@ class SetupOverlay(
                         SimplePillItem("src:cnc", "CNCVerse Addon", "Community addon", checked = settings.cncVerseEnabled),
                         SimplePillItem("src:zee", "Zee Repository", "Zee & Sony feeds", checked = settings.zeeRepoEnabled),
                         SimplePillItem("src:samsung", "Samsung TV+", "Free FAST + guide", checked = settings.samsungTvEnabled),
-                        SimplePillItem("src:xiaomi", "Xiaomi TV+", "Free FAST playlist", checked = settings.xiaomiTvEnabled),
-                        SimplePillItem("src:tcl", "TCL Channel", "Free FAST playlist", checked = settings.tclTvEnabled),
+                        SimplePillItem("src:xiaomi", "Xiaomi TV+", "Direct API + EPG", checked = settings.xiaomiTvEnabled),
+                        SimplePillItem("src:tcl", "TCL Channel", "Direct API + FAST", checked = settings.tclTvEnabled),
                         SimplePillItem("src:iptvorg", "Public IPTV (iptv-org)", "Free public streams", checked = settings.publicIptvEnabled)
                     )
                 )

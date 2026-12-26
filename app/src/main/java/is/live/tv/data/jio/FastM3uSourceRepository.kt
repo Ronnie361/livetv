@@ -10,7 +10,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Loader for public FAST M3U playlists (Xiaomi TV+ and TCL Channel) hosted at apsattv.com.
+ * Unified loader for Xiaomi TV+ and TCL Channel.
+ * Queries the direct APIs first (with live metadata, macro substitution, and Xiaomi EPG IDs),
+ * then supplements or falls back to the public apsattv.com FAST M3U playlists.
  * Sets isCustomPlaylist = true so JioTV tokens/headers are never sent to external hosts.
  */
 object FastM3uSourceRepository {
@@ -28,20 +30,86 @@ object FastM3uSourceRepository {
         "all" to "All Regions",
         "in" to "India",
         "us" to "United States",
-        "eu" to "Europe",
         "gb" to "United Kingdom",
+        "de" to "Germany",
+        "es" to "Spain",
+        "fr" to "France",
+        "it" to "Italy",
         "ca" to "Canada",
-        "au" to "Australia"
+        "au" to "Australia",
+        "eu" to "Europe"
     )
 
     fun regionLabel(code: String): String =
         REGIONS.firstOrNull { it.first.equals(code, ignoreCase = true) }?.second ?: code.uppercase()
 
-    fun loadXiaomiChannels(cacheDir: File, forceNetwork: Boolean = false, region: String = "all"): List<Channel> =
-        filterByRegion(loadFeed(cacheDir, XIAOMI_URL, XIAOMI_CACHE, PROVIDER_XIAOMI, forceNetwork), region)
+    fun loadXiaomiChannels(
+        cacheDir: File,
+        forceNetwork: Boolean = false,
+        region: String = "all",
+        cacheOnly: Boolean = false
+    ): List<Channel> {
+        val direct = XiaomiTvPlusRepository.loadChannels(
+            cacheDir,
+            region = region,
+            forceNetwork = forceNetwork,
+            cacheOnly = cacheOnly
+        )
+        val fallback = filterByRegion(
+            loadFeed(cacheDir, XIAOMI_URL, XIAOMI_CACHE, PROVIDER_XIAOMI, forceNetwork, cacheOnly),
+            region
+        )
+        return mergePreferPrimary(direct, fallback)
+    }
 
-    fun loadTclChannels(cacheDir: File, forceNetwork: Boolean = false, region: String = "all"): List<Channel> =
-        filterByRegion(loadFeed(cacheDir, TCL_URL, TCL_CACHE, PROVIDER_TCL, forceNetwork), region)
+    fun loadTclChannels(
+        cacheDir: File,
+        forceNetwork: Boolean = false,
+        region: String = "all",
+        cacheOnly: Boolean = false
+    ): List<Channel> {
+        val direct = TclChannelRepository.loadChannels(
+            cacheDir,
+            region = region,
+            forceNetwork = forceNetwork,
+            cacheOnly = cacheOnly
+        )
+        val fallback = filterByRegion(
+            loadFeed(cacheDir, TCL_URL, TCL_CACHE, PROVIDER_TCL, forceNetwork, cacheOnly),
+            region
+        )
+        return mergePreferPrimary(direct, fallback)
+    }
+
+    internal fun mergePreferPrimary(primary: List<Channel>, secondary: List<Channel>): List<Channel> {
+        if (primary.isEmpty()) return secondary
+        if (secondary.isEmpty()) return primary
+        val merged = LinkedHashMap<String, Channel>(primary.size + secondary.size)
+        for (ch in primary) {
+            val key = ChannelCatalogMerger.canonicalKey(ch.name).ifEmpty { ch.normalizedName }
+            merged.putIfAbsent(key, ch)
+        }
+        for (ch in secondary) {
+            val key = ChannelCatalogMerger.canonicalKey(ch.name).ifEmpty { ch.normalizedName }
+            val existing = merged[key]
+            if (existing == null) {
+                merged[key] = ch
+            } else {
+                // Keep direct API stream first, and append fallback URL only if distinct
+                val existingUrls = existing.sources.flatMap { it.streams }.map { it.url.substringBefore('?') }.toSet()
+                val newStreams = ch.sources.flatMap { it.streams }.filter { it.url.substringBefore('?') !in existingUrls }
+                if (newStreams.isNotEmpty()) {
+                    val primarySrc = existing.sources.first()
+                    val updatedPrimary = primarySrc.copy(streams = primarySrc.streams + newStreams)
+                    merged[key] = existing.copy(
+                        poster = existing.poster.ifBlank { ch.poster },
+                        sources = listOf(updatedPrimary) + existing.sources.drop(1)
+                    )
+                }
+            }
+        }
+        return merged.values.toList()
+    }
 
     private fun filterByRegion(channels: List<Channel>, region: String): List<Channel> {
         val code = region.trim().lowercase().ifBlank { "all" }
@@ -57,6 +125,10 @@ object FastM3uSourceRepository {
                     url.contains("-na-") || url.contains("country=us") || name.contains("(us)")
                 "eu" -> url.contains("-eu-") || url.contains("_eu_") || url.contains("europe") ||
                     url.contains("it-") || url.contains("-fr-") || url.contains("-es-") || url.contains("-de-")
+                "de" -> url.contains("-de-") || url.contains("_de_") || name.contains("(de)")
+                "es" -> url.contains("-es-") || url.contains("_es_") || name.contains("(es)")
+                "fr" -> url.contains("-fr-") || url.contains("_fr_") || name.contains("(fr)")
+                "it" -> url.contains("-it-") || url.contains("_it_") || name.contains("(it)")
                 "gb" -> url.contains("-gb-") || url.contains("-uk-") || url.contains("_uk_") || name.contains("(uk)")
                 "ca" -> url.contains("-ca-") || url.contains("_ca_") || name.contains("(ca)")
                 "au" -> url.contains("-au-") || url.contains("_au_") || name.contains("(au)")
@@ -75,12 +147,13 @@ object FastM3uSourceRepository {
         urlStr: String,
         cacheName: String,
         provider: String,
-        forceNetwork: Boolean
+        forceNetwork: Boolean,
+        cacheOnly: Boolean
     ): List<Channel> {
         val file = File(cacheDir, cacheName)
         val stale = !file.exists() || file.length() == 0L ||
             (System.currentTimeMillis() - file.lastModified()) > CACHE_TTL_MS
-        val raw = if (forceNetwork || stale) {
+        val raw = if (!cacheOnly && (forceNetwork || stale)) {
             download(urlStr)?.also { text ->
                 runCatching { ZeeRepository.writeFileAtomically(file, text) }
             } ?: readFile(file)
@@ -136,6 +209,22 @@ object FastM3uSourceRepository {
             } else emptyList()
             val langs = ChannelClassifier.refineLanguages(cleanName, rawGroup, baseLangs)
             val normKey = LanguageClassifier.normalizeKey("${provider.lowercase()}:$cleanName")
+            val streamUrl = when {
+                !FastUrlMacroReplacer.hasUnresolvedMacros(item.streamUrl) -> item.streamUrl
+                provider == PROVIDER_XIAOMI -> FastUrlMacroReplacer.replaceForXiaomi(
+                    url = item.streamUrl,
+                    channelTitle = cleanName,
+                    contentId = item.id,
+                    contentGenre = group
+                )
+                provider == PROVIDER_TCL -> FastUrlMacroReplacer.replaceForTcl(
+                    url = item.streamUrl,
+                    channelTitle = cleanName,
+                    contentId = item.id,
+                    contentGenre = group
+                )
+                else -> item.streamUrl
+            }
             out.add(
                 Channel(
                     number = 0, // Assigned cleanly by ChannelCatalogMerger (1..9999)
@@ -152,7 +241,7 @@ object FastM3uSourceRepository {
                             provider = provider,
                             streams = listOf(
                                 RawStreamSpec(
-                                    url = item.streamUrl,
+                                    url = streamUrl,
                                     title = cleanName,
                                     poster = item.logoUrl,
                                     nation = group,

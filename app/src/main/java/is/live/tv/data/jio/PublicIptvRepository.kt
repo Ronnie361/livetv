@@ -73,13 +73,14 @@ object PublicIptvRepository {
     fun loadChannels(
         cacheDir: File,
         region: String = DEFAULT_REGION,
-        forceNetwork: Boolean = false
+        forceNetwork: Boolean = false,
+        cacheOnly: Boolean = false
     ): List<Channel> {
         val code = region.trim().lowercase().ifBlank { DEFAULT_REGION }
         val file = File(cacheDir, "iptv_org_$code.m3u")
         val stale = !file.exists() || file.length() == 0L ||
             (System.currentTimeMillis() - file.lastModified()) > CACHE_TTL_MS
-        val raw = if (forceNetwork || stale) {
+        val raw = if (!cacheOnly && (forceNetwork || stale)) {
             download(playlistUrl(code))?.also { text ->
                 runCatching { ZeeRepository.writeFileAtomically(file, text) }
             } ?: readFile(file)

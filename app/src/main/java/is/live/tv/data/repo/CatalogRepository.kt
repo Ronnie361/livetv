@@ -589,6 +589,9 @@ class CatalogRepository(
 
         private val CATEGORY_ALIASES = mapOf(
             "business news" to "Business",
+            "business" to "Business",
+            "finance" to "Business",
+            "markets" to "Business",
             "hindi news" to "News",
             "english news" to "News",
             "regional news" to "News",
@@ -597,33 +600,111 @@ class CatalogRepository(
             "national news" to "News",
             "international news" to "News",
             "breaking news" to "News",
+            "news & opinion" to "News",
+            "current affairs" to "News",
             "hindi movies" to "Movies",
             "english movies" to "Movies",
             "regional movies" to "Movies",
+            "feature film" to "Movies",
+            "feature films" to "Movies",
             "bollywood" to "Movies",
+            "hollywood" to "Movies",
             "cinema" to "Movies",
             "films" to "Movies",
+            "film" to "Movies",
+            "short film" to "Movies",
+            "horror" to "Movies",
             "hindi entertainment" to "Entertainment",
             "english entertainment" to "Entertainment",
             "regional entertainment" to "Entertainment",
             "general entertainment" to "Entertainment",
+            "general variety" to "Entertainment",
+            "variety" to "Entertainment",
+            "reality" to "Entertainment",
+            "classic tv" to "Entertainment",
+            "classic" to "Entertainment",
+            "tv shows" to "Entertainment",
+            "tv show" to "Entertainment",
+            "series" to "Entertainment",
+            "streaming" to "Entertainment",
+            "popular" to "Entertainment",
+            "general" to "Entertainment",
+            "talk" to "Entertainment",
+            "drama" to "Entertainment",
+            "action" to "Entertainment",
+            "thriller" to "Entertainment",
+            "horror" to "Movies",
+            "romance" to "Entertainment",
+            "mystery" to "Entertainment",
+            "sci-fi" to "Entertainment",
+            "family" to "Entertainment",
             "gec" to "Entertainment",
+            "legislative" to "News",
+            "undefined" to "Others",
+            "unknown" to "Others",
+            "misc" to "Others",
+            "culture" to "Lifestyle",
+            "weather" to "News",
+            "auto" to "Infotainment",
+            "cooking" to "Lifestyle",
             "hindi music" to "Music",
             "english music" to "Music",
             "regional music" to "Music",
             "kids & family" to "Kids",
+            "kids & junior" to "Kids",
+            "kids&junior" to "Kids",
+            "kids, cartoons" to "Kids",
             "children" to "Kids",
+            "children's" to "Kids",
+            "children's programming" to "Kids",
+            "childrens programming" to "Kids",
             "cartoon" to "Kids",
+            "cartoons" to "Kids",
             "animation" to "Kids",
+            "anime" to "Kids",
+            "junior" to "Kids",
+            "youth" to "Kids",
+            "comedy variety" to "Comedy",
+            "stand-up" to "Comedy",
+            "standup" to "Comedy",
+            "sitcom" to "Comedy",
+            "sports event" to "Sports",
+            "sports & outdoor" to "Sports",
+            "sports & outdoors" to "Sports",
+            "outdoor" to "Sports",
+            "outdoors" to "Sports",
+            "adventure" to "Sports",
+            "motorsports" to "Sports",
+            "extreme sports" to "Sports",
             "religious" to "Devotional",
             "spiritual" to "Devotional",
+            "devotion" to "Devotional",
             "bhakti" to "Devotional",
+            "faith" to "Devotional",
             "jio darshan" to "Devotional",
             "documentary" to "Infotainment",
+            "documentaries" to "Infotainment",
             "science" to "Infotainment",
             "nature" to "Infotainment",
+            "wildlife" to "Infotainment",
             "history" to "Infotainment",
-            "knowledge" to "Infotainment"
+            "knowledge" to "Infotainment",
+            "entertainment, travel" to "Lifestyle",
+            "travel" to "Lifestyle",
+            "food" to "Lifestyle",
+            "cooking" to "Lifestyle",
+            "home & garden" to "Lifestyle",
+            "fashion" to "Lifestyle",
+            "health" to "Lifestyle",
+            "wellness" to "Lifestyle",
+            "fitness" to "Lifestyle",
+            "instructions" to "Educational",
+            "instructional" to "Educational",
+            "tutorial" to "Educational",
+            "how-to" to "Educational",
+            "education" to "Educational",
+            "learning" to "Educational",
+            "advice" to "Lifestyle"
         )
 
         private val PREFERRED_CATEGORY_ORDER = listOf(
@@ -668,16 +749,26 @@ class CatalogRepository(
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) return "Others"
             val low = trimmed.lowercase()
+                .replace('\u2019', '\'')
+                .replace('\u2018', '\'')
+                .replace(Regex("\\s+"), " ")
+                .trim()
             CATEGORY_ALIASES[low]?.let { return it }
             return when {
-                low.contains("business") && low.contains("news") -> "Business"
-                low.contains("news") -> "News"
+                low.contains("business") || low.contains("financ") -> "Business"
+                low.contains("news") || low.contains("current affair") || low.contains("legislative") || low.contains("weather") -> "News"
                 low.contains("movie") || low.contains("cinema") || low.contains("film") -> "Movies"
-                low.contains("sport") -> "Sports"
-                low.contains("kid") || low.contains("cartoon") -> "Kids"
+                low.contains("sport") || low.contains("outdoor") || low.contains("adventure") -> "Sports"
+                low.contains("kid") || low.contains("child") || low.contains("cartoon") || low.contains("anime") || low.contains("junior") -> "Kids"
+                low.contains("comedy") || low.contains("sitcom") || low.contains("stand-up") || low.contains("standup") -> "Comedy"
                 low.contains("music") -> "Music"
-                low.contains("devotion") || low.contains("relig") || low.contains("spiritual") -> "Devotional"
-                low.contains("entertainment") -> "Entertainment"
+                low.contains("devotion") || low.contains("relig") || low.contains("spiritual") || low.contains("faith") -> "Devotional"
+                low.contains("docu") || low.contains("infotain") || low.contains("science") || low.contains("wildlife") || low.contains("nature") || low.contains("history") -> "Infotainment"
+                low.contains("travel") || low.contains("lifestyle") || low.contains("food") || low.contains("cook") || low.contains("fashion") || low.contains("wellness") || low.contains("health") || low.contains("culture") -> "Lifestyle"
+                low.contains("educat") || low.contains("instruct") || low.contains("tutorial") || low.contains("learning") -> "Educational"
+                low.contains("shop") -> "Shopping"
+                low.contains("entertainment") || low.contains("variety") || low.contains("reality") || low.contains("classic") || low.contains("tv show") || low.contains("streaming") || low.contains("popular") || low.contains("series") || low.contains("family") || low.contains("general") -> "Entertainment"
+                low.contains("undefined") || low.contains("unknown") -> "Others"
                 else -> trimmed
             }
         }

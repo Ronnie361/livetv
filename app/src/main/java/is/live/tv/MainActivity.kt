@@ -36,6 +36,7 @@ import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.LinearLayout
 import kotlin.math.abs
@@ -60,16 +61,20 @@ import `is`.live.tv.data.jio.JioApiClient
 import `is`.live.tv.data.jio.JioTokenRefreshScheduler
 import `is`.live.tv.data.jio.PublicIptvRepository
 import `is`.live.tv.data.jio.SamsungTvPlusRepository
+import `is`.live.tv.data.jio.TclChannelRepository
+import `is`.live.tv.data.jio.XiaomiTvPlusRepository
 import `is`.live.tv.data.jio.ZeeRepository
 import `is`.live.tv.data.lang.LanguageClassifier
 import `is`.live.tv.data.model.AspectMode
 import `is`.live.tv.data.model.Channel
+import `is`.live.tv.data.model.ChannelNumbering
 import `is`.live.tv.data.model.FilterMode
 import `is`.live.tv.data.prefs.SettingsStore
 import `is`.live.tv.data.repo.CatalogRepository
 import `is`.live.tv.player.AudioTrackOption
 import `is`.live.tv.player.PlaybackCandidate
 import `is`.live.tv.player.StreamRecorder
+import `is`.live.tv.player.StreamResolver
 import `is`.live.tv.player.SubtitleTrackOption
 import `is`.live.tv.player.TvPlayerManager
 import `is`.live.tv.player.VideoQualityOption
@@ -93,7 +98,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
+import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listener, SettingsOverlay.Host {
 
@@ -221,7 +228,11 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
     private val bannerEpgExecutor = Executors.newSingleThreadExecutor()
-    private val gridEpgExecutor = Executors.newSingleThreadExecutor()
+    private val gridEpgExecutor = Executors.newFixedThreadPool(3)
+    private val xmltvExecutor = Executors.newSingleThreadExecutor()
+    @Volatile private var cncReachable: Boolean? = null
+    @Volatile private var cncLastProbeMs: Long = 0L
+    private val cncProbeInFlight = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val clockFormat = SimpleDateFormat("EEE d MMM h:mm a", Locale.getDefault())
     private val epgTimeFormat = SimpleDateFormat("h:mm a", Locale.getDefault())
@@ -263,6 +274,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private var lastBackPressMs: Long = 0L
     private var exitBackCount: Int = 0
     private var pendingRecordAfterPermission = false
+    private var initialCatalogLoadComplete = false
+    private var xmltvPreloadScheduled = false
+    private var pendingOpenRequest: Triple<FilterMode, String, Boolean>? = null
 
     private val digitBuffer = StringBuilder()
 
@@ -364,8 +378,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             textureView = playerTexture,
             listener = this,
             initialBufferPreset = settings.bufferPreset,
-            initialUseTextureView = false,
-            settingsStore = settings
+            initialUseTextureView = settings.useTextureView,
+            settingsStore = settings,
+            isCncAvailable = { !settings.cncHideUnavailable || cncReachable != false }
         )
         if (settings.isJioLoggedIn && settings.jioTvEnabled) {
             JioTokenRefreshScheduler.schedule(this)
@@ -384,10 +399,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         updateVideoSurfaceAndBlur()
         loadCatalogsOnStartup()
         if (settings.samsungTvEnabled) {
-            bgExecutor.execute { SamsungTvPlusRepository.resolveAndCacheRedirect("https://jmp2.uk/stvp-INBD13000043W") }
+            gridEpgExecutor.execute { SamsungTvPlusRepository.resolveAndCacheRedirect("https://jmp2.uk/stvp-INBD13000043W") }
         }
-        // Preload XMLTV feeds asynchronously so EPG works even without Jio login or after switching
-        gridEpgExecutor.execute { epgRepository.preloadXmltv() }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -519,9 +532,10 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             context = this,
             rootView = findViewById(R.id.settingsInclude),
             settings = settings,
-            onRequestRefresh = { triggerManifestRefresh(showFeedback = true) },
+            onRequestRefresh = { triggerManifestRefresh(showFeedback = true, forceAll = true) },
             onFiltersChanged = { onFiltersUpdated() },
             onPlaybackSettingsChanged = {
+                updateVideoSurfaceAndBlur()
                 playerManager.updatePreferences(
                     preferredLanguageName = preferredLangOverride(currentChannel),
                     defaultMaxHeight = settings.defaultQualityHeight
@@ -540,7 +554,17 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 File(filesDir, "catalog_cache.json").delete()
                 File(filesDir, "jio_channels_cache_v3.json").delete()
                 File(filesDir, "jio_channels_cache_v4.json").delete()
-                File(filesDir, "epg_xmltv_cache.xml").delete()
+                filesDir.listFiles()?.forEach { f ->
+                    if (f.name.startsWith("epg_xmltv_") ||
+                        ((f.name.startsWith("xiaomi_guide_") || f.name.startsWith("tcl_api_channels_")) &&
+                            f.name.endsWith(".json"))
+                    ) {
+                        f.delete()
+                    }
+                }
+                File(filesDir, "xiaomi_channels_cache.m3u").delete()
+                File(filesDir, "tclplus_channels_cache.m3u").delete()
+                XiaomiTvPlusRepository.clearEpgCache()
                 settings.lastSyncMs = 0L
                 showToast("Cache cleared")
             },
@@ -554,10 +578,16 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     JioTokenRefreshScheduler.schedule(this)
                     JioApiClient.warmUpConnections()
                 }
-                triggerManifestRefresh(showFeedback = true)
+                triggerManifestRefresh(showFeedback = true, forceSource = "jio")
             },
             onSourcesChanged = {
-                triggerManifestRefresh(showFeedback = true)
+                // Show cached channels immediately and only fetch newly enabled/stale sources.
+                reloadCatalogsQuick(forcePlaylistsNetwork = false)
+                triggerManifestRefresh(showFeedback = false, forceAll = false)
+            },
+            onRefreshSource = { srcKey ->
+                reloadCatalogsQuick(forcePlaylistsNetwork = false)
+                triggerManifestRefresh(showFeedback = true, forceAll = false, forceSource = srcKey)
             },
             onRefreshZeeRepo = {
                 showToast("Refreshing Zee Repository...")
@@ -587,6 +617,21 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     preferredLanguageName = preferredLangOverride(currentChannel),
                     defaultMaxHeight = settings.defaultQualityHeight
                 )
+            },
+            onSourceOrderChanged = {
+                showToast("Source order updated")
+            },
+            onCncHideUnavailableChanged = {
+                cncReachable = null
+                cncLastProbeMs = 0L
+                reloadCatalogsQuick(forcePlaylistsNetwork = false)
+                if (settings.cncVerseEnabled && settings.cncHideUnavailable) {
+                    bgExecutor.execute {
+                        val cachedCnc = repository.loadCachedCatalogs()
+                        scheduleCncHealthProbe(cachedCnc, force = true)
+                    }
+                }
+                settingsOverlay.refreshValuesIfVisible()
             }
         )
         settingsOverlay.attachHost(this)
@@ -796,9 +841,22 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         findViewById<View>(R.id.setupCardContainer)?.let { card ->
             val lp = card.layoutParams as FrameLayout.LayoutParams
             val targetW = if (dm.widthPixels < (680f * d)) FrameLayout.LayoutParams.MATCH_PARENT else (640f * d).roundToInt()
-            if (lp.width != targetW) {
+            val shortScreen = rootH < (680f * d)
+            val targetH = if (shortScreen) FrameLayout.LayoutParams.MATCH_PARENT else FrameLayout.LayoutParams.WRAP_CONTENT
+            if (lp.width != targetW || lp.height != targetH) {
                 lp.width = targetW
+                lp.height = targetH
                 card.layoutParams = lp
+            }
+            findViewById<View>(R.id.setupRecyclerView)?.let { rv ->
+                val rvLp = rv.layoutParams as LinearLayout.LayoutParams
+                val desiredH = if (shortScreen) 0 else (300f * d).roundToInt()
+                val desiredWeight = if (shortScreen) 1f else 0f
+                if (rvLp.height != desiredH || rvLp.weight != desiredWeight) {
+                    rvLp.height = desiredH
+                    rvLp.weight = desiredWeight
+                    rv.layoutParams = rvLp
+                }
             }
         }
         findViewById<View>(R.id.donateOverlayRoot)?.let { dRoot ->
@@ -1500,55 +1558,120 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val tclRegion = settings.tclRegion
         val iptvOrgOn = settings.publicIptvEnabled
         val iptvOrgRegion = settings.publicIptvRegion
-        val useStb = settings.useStbNumbers
-        val numMapFile = stableNumberMapFile(useStb)
-        epgRepository.setSamsungRegion(samsungRegion)
+        val numbering = settings.channelNumbering
+        val useStb = numbering == ChannelNumbering.JIO_STB
+        val tpMap = if (numbering == ChannelNumbering.TATA_PLAY) tataPlayNumberMap else emptyMap()
+        val numMapFile = stableNumberMapFile(numbering)
+        val indianXmltv = settings.jioTvEnabled || settings.cncVerseEnabled || includeZee || iptvOrgOn
+        epgRepository.setEnabledSources(
+            indianXmltv = indianXmltv,
+            samsung = samsungOn,
+            samsungReg = samsungRegion,
+            tcl = tclOn,
+            tclReg = tclRegion
+        )
+        epgRepository.setXiaomiRegion(xiaomiRegion)
+        val hideUnavailableCnc = settings.cncHideUnavailable
         bgExecutor.execute {
             val cachedCnc = if (settings.cncVerseEnabled) repository.loadCachedCatalogs() else emptyList()
+            val effectiveCncOn = settings.cncVerseEnabled && (!hideUnavailableCnc || cncReachable != false)
+            if (settings.cncVerseEnabled && hideUnavailableCnc && cachedCnc.isNotEmpty()) {
+                scheduleCncHealthProbe(cachedCnc, force = false)
+            }
             val cachedJio = if (settings.jioTvEnabled || includeZee) {
                 JioApiClient.readChannelCache(filesDir, includeZee = includeZee)
             } else emptyList()
-            val customChannels = CustomPlaylistRepository.loadAll(filesDir, playlists, forceNetwork = false)
+            val customChannels = CustomPlaylistRepository.loadAll(
+                filesDir,
+                playlists,
+                forceNetwork = false,
+                cacheOnly = true
+            )
             val samsungChannels = if (samsungOn) {
-                SamsungTvPlusRepository.loadChannels(filesDir, samsungRegion, forceNetwork = false).also {
+                SamsungTvPlusRepository.loadChannels(
+                    filesDir,
+                    samsungRegion,
+                    forceNetwork = false,
+                    cacheOnly = true
+                ).also {
                     epgRepository.setInlinePrograms(SamsungTvPlusRepository.getInlineEpg())
                 }
             } else emptyList()
-            val xiaomiChannels = if (xiaomiOn) FastM3uSourceRepository.loadXiaomiChannels(filesDir, forceNetwork = false, region = xiaomiRegion) else emptyList()
-            val tclChannels = if (tclOn) FastM3uSourceRepository.loadTclChannels(filesDir, forceNetwork = false, region = tclRegion) else emptyList()
-            val iptvOrgChannels = if (iptvOrgOn) PublicIptvRepository.loadChannels(filesDir, region = iptvOrgRegion, forceNetwork = false) else emptyList()
+            val xiaomiChannels = if (xiaomiOn) {
+                FastM3uSourceRepository.loadXiaomiChannels(
+                    filesDir,
+                    forceNetwork = false,
+                    region = xiaomiRegion,
+                    cacheOnly = true
+                )
+            } else emptyList()
+            val tclChannels = if (tclOn) {
+                FastM3uSourceRepository.loadTclChannels(
+                    filesDir,
+                    forceNetwork = false,
+                    region = tclRegion,
+                    cacheOnly = true
+                )
+            } else emptyList()
+            if (xiaomiChannels.isNotEmpty()) {
+                val xiaIds = xiaomiChannels.mapNotNull { it.jioChannelId.takeIf { id -> id.startsWith(XiaomiTvPlusRepository.EPG_PREFIX) } }.take(40)
+                if (xiaIds.isNotEmpty()) {
+                    gridEpgExecutor.execute {
+                        runCatching { XiaomiTvPlusRepository.fetchEpgBatch(xiaIds, xiaomiRegion) }
+                    }
+                }
+            }
+            val zeeNeedsFreshTokens = includeZee && !ZeeRepository.hasAnyFreshToken()
+            val iptvOrgChannels = if (iptvOrgOn) {
+                PublicIptvRepository.loadChannels(
+                    filesDir,
+                    region = iptvOrgRegion,
+                    forceNetwork = false,
+                    cacheOnly = true
+                )
+            } else emptyList()
             val combined = ChannelCatalogMerger.merge(
                 cncChannels = cachedCnc,
                 jioChannels = cachedJio,
                 isJioLoggedIn = settings.isJioLoggedIn,
                 notInPlanIds = settings.notInPlanChannels,
                 jioEnabled = settings.jioTvEnabled,
-                cncEnabled = settings.cncVerseEnabled,
+                cncEnabled = effectiveCncOn,
                 zeeEnabled = includeZee,
                 hideNotInPlan = settings.hideNotInPlan,
                 extraChannels = samsungChannels + xiaomiChannels + tclChannels + iptvOrgChannels + customChannels,
                 useStbNumbers = useStb,
-                numberMapFile = numMapFile
+                numberMapFile = numMapFile,
+                tataPlayNumbers = tpMap
             )
             val hasCache = combined.isNotEmpty()
+            val missingEnabledCache = (samsungOn && samsungChannels.isEmpty()) ||
+                (xiaomiOn && xiaomiChannels.isEmpty()) ||
+                (tclOn && tclChannels.isEmpty()) ||
+                (iptvOrgOn && iptvOrgChannels.isEmpty()) ||
+                (playlists.any { it.enabled } && customChannels.isEmpty())
             mainHandler.post {
                 if (seq != sourceRefreshSeq.get()) return@post
                 applyLoadedChannels(combined, autoTuneIfIdle = true)
+                if (zeeNeedsFreshTokens) {
+                    bgExecutor.execute {
+                        runCatching { ZeeRepository.fetchLiveTokens(filesDir) }
+                    }
+                }
                 val needsSchemaUpdate = settings.catalogSchemaVersion < 6
-                val needsRefresh = needsSchemaUpdate || CatalogRepository.shouldRefresh(
+                val needsRefresh = needsSchemaUpdate || missingEnabledCache || CatalogRepository.shouldRefresh(
                     nowMs = System.currentTimeMillis(),
                     lastSyncMs = settings.lastSyncMs,
                     interval = settings.refreshInterval,
                     hasCache = hasCache
                 )
-                val zeeNeedsFreshTokens = includeZee && !ZeeRepository.hasAnyFreshToken()
                 val hasAnySource = (settings.cncVerseEnabled && settings.manifestUrls.isNotEmpty()) ||
                     (settings.jioTvEnabled && settings.isJioLoggedIn) ||
                     settings.zeeRepoEnabled ||
                     samsungOn || xiaomiOn || tclOn || iptvOrgOn ||
                     settings.customPlaylists.any { it.enabled }
-                if ((needsRefresh || zeeNeedsFreshTokens) && hasAnySource) {
-                    triggerManifestRefresh(showFeedback = !hasCache)
+                if (needsRefresh && hasAnySource) {
+                    triggerManifestRefresh(showFeedback = !hasCache, forceAll = false)
                 }
             }
         }
@@ -1566,35 +1689,82 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val tclRegion = settings.tclRegion
         val iptvOrgOn = settings.publicIptvEnabled
         val iptvOrgRegion = settings.publicIptvRegion
-        val useStb = settings.useStbNumbers
-        val numMapFile = stableNumberMapFile(useStb)
-        epgRepository.setSamsungRegion(samsungRegion)
+        val numbering = settings.channelNumbering
+        val useStb = numbering == ChannelNumbering.JIO_STB
+        val tpMap = if (numbering == ChannelNumbering.TATA_PLAY) tataPlayNumberMap else emptyMap()
+        val numMapFile = stableNumberMapFile(numbering)
+        val indianXmltv = settings.jioTvEnabled || settings.cncVerseEnabled || includeZee || iptvOrgOn
+        epgRepository.setEnabledSources(
+            indianXmltv = indianXmltv,
+            samsung = samsungOn,
+            samsungReg = samsungRegion,
+            tcl = tclOn,
+            tclReg = tclRegion
+        )
+        epgRepository.setXiaomiRegion(xiaomiRegion)
+        val hideUnavailableCnc = settings.cncHideUnavailable
         bgExecutor.execute {
             val cachedCnc = if (settings.cncVerseEnabled) repository.loadCachedCatalogs() else emptyList()
+            val effectiveCncOn = settings.cncVerseEnabled && (!hideUnavailableCnc || cncReachable != false)
+            if (settings.cncVerseEnabled && hideUnavailableCnc && cachedCnc.isNotEmpty()) {
+                scheduleCncHealthProbe(cachedCnc, force = false)
+            }
             val cachedJio = if (settings.jioTvEnabled || includeZee) {
                 JioApiClient.readChannelCache(filesDir, includeZee = includeZee)
             } else emptyList()
-            val customChannels = CustomPlaylistRepository.loadAll(filesDir, playlists, forceNetwork = forcePlaylistsNetwork)
+            val customChannels = CustomPlaylistRepository.loadAll(
+                filesDir,
+                playlists,
+                forceNetwork = forcePlaylistsNetwork,
+                cacheOnly = !forcePlaylistsNetwork
+            )
             val samsungChannels = if (samsungOn) {
-                SamsungTvPlusRepository.loadChannels(filesDir, samsungRegion, forceNetwork = false).also {
+                SamsungTvPlusRepository.loadChannels(
+                    filesDir,
+                    samsungRegion,
+                    forceNetwork = false,
+                    cacheOnly = true
+                ).also {
                     epgRepository.setInlinePrograms(SamsungTvPlusRepository.getInlineEpg())
                 }
             } else emptyList()
-            val xiaomiChannels = if (xiaomiOn) FastM3uSourceRepository.loadXiaomiChannels(filesDir, forceNetwork = false, region = xiaomiRegion) else emptyList()
-            val tclChannels = if (tclOn) FastM3uSourceRepository.loadTclChannels(filesDir, forceNetwork = false, region = tclRegion) else emptyList()
-            val iptvOrgChannels = if (iptvOrgOn) PublicIptvRepository.loadChannels(filesDir, region = iptvOrgRegion, forceNetwork = false) else emptyList()
+            val xiaomiChannels = if (xiaomiOn) {
+                FastM3uSourceRepository.loadXiaomiChannels(
+                    filesDir,
+                    forceNetwork = false,
+                    region = xiaomiRegion,
+                    cacheOnly = true
+                )
+            } else emptyList()
+            val tclChannels = if (tclOn) {
+                FastM3uSourceRepository.loadTclChannels(
+                    filesDir,
+                    forceNetwork = false,
+                    region = tclRegion,
+                    cacheOnly = true
+                )
+            } else emptyList()
+            val iptvOrgChannels = if (iptvOrgOn) {
+                PublicIptvRepository.loadChannels(
+                    filesDir,
+                    region = iptvOrgRegion,
+                    forceNetwork = false,
+                    cacheOnly = true
+                )
+            } else emptyList()
             val combined = ChannelCatalogMerger.merge(
                 cncChannels = cachedCnc,
                 jioChannels = cachedJio,
                 isJioLoggedIn = settings.isJioLoggedIn,
                 notInPlanIds = settings.notInPlanChannels,
                 jioEnabled = settings.jioTvEnabled,
-                cncEnabled = settings.cncVerseEnabled,
+                cncEnabled = effectiveCncOn,
                 zeeEnabled = includeZee,
                 hideNotInPlan = settings.hideNotInPlan,
                 extraChannels = samsungChannels + xiaomiChannels + tclChannels + iptvOrgChannels + customChannels,
                 useStbNumbers = useStb,
-                numberMapFile = numMapFile
+                numberMapFile = numMapFile,
+                tataPlayNumbers = tpMap
             )
             mainHandler.post {
                 if (seq != sourceRefreshSeq.get()) return@post
@@ -1607,7 +1777,11 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         }
     }
 
-    private fun triggerManifestRefresh(showFeedback: Boolean) {
+    private fun triggerManifestRefresh(
+        showFeedback: Boolean,
+        forceAll: Boolean = false,
+        forceSource: String? = null
+    ) {
         if (showFeedback) showToast("Syncing channels...")
         val seq = sourceRefreshSeq.incrementAndGet()
         val urls = settings.manifestUrls
@@ -1626,59 +1800,155 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val tclRegion = settings.tclRegion
         val iptvOrgOn = settings.publicIptvEnabled
         val iptvOrgRegion = settings.publicIptvRegion
-        val useStb = settings.useStbNumbers
-        val numMapFile = stableNumberMapFile(useStb)
-        epgRepository.setSamsungRegion(samsungRegion)
-        bgExecutor.execute {
-            val cncRes = if (cncOn && urls.isNotEmpty()) repository.refreshFromManifests(urls) else Result.success(emptyList())
-            val cncChannels = if (cncOn) (cncRes.getOrNull() ?: repository.loadCachedCatalogs()) else emptyList()
-            val jioRes = if (jioOn || zeeOn) {
-                JioApiClient.getMobileChannelList(filesDir, forceNetwork = true, includeZee = zeeOn)
-            } else Result.success(emptyList())
-            val jioChannels = if (jioOn || zeeOn) {
-                jioRes.getOrNull() ?: JioApiClient.readChannelCache(filesDir, includeZee = zeeOn)
-            } else emptyList()
-            val customChannels = CustomPlaylistRepository.loadAll(filesDir, playlists, forceNetwork = true)
-            val samsungChannels = if (samsungOn) {
-                SamsungTvPlusRepository.loadChannels(filesDir, samsungRegion, forceNetwork = true).also {
-                    epgRepository.setInlinePrograms(SamsungTvPlusRepository.getInlineEpg())
-                }
-            } else emptyList()
-            val xiaomiChannels = if (xiaomiOn) FastM3uSourceRepository.loadXiaomiChannels(filesDir, forceNetwork = true, region = xiaomiRegion) else emptyList()
-            val tclChannels = if (tclOn) FastM3uSourceRepository.loadTclChannels(filesDir, forceNetwork = true, region = tclRegion) else emptyList()
-            val iptvOrgChannels = if (iptvOrgOn) PublicIptvRepository.loadChannels(filesDir, region = iptvOrgRegion, forceNetwork = true) else emptyList()
-            val combined = ChannelCatalogMerger.merge(
-                cncChannels = cncChannels,
-                jioChannels = jioChannels,
-                isJioLoggedIn = loggedIn,
-                notInPlanIds = notInPlan,
-                jioEnabled = jioOn,
-                cncEnabled = cncOn,
-                zeeEnabled = zeeOn,
-                hideNotInPlan = hideNip,
-                extraChannels = samsungChannels + xiaomiChannels + tclChannels + iptvOrgChannels + customChannels,
-                useStbNumbers = useStb,
-                numberMapFile = numMapFile
+        val numbering = settings.channelNumbering
+        val useStb = numbering == ChannelNumbering.JIO_STB
+        val tpMap = if (numbering == ChannelNumbering.TATA_PLAY) tataPlayNumberMap else emptyMap()
+        val numMapFile = stableNumberMapFile(numbering)
+        val shouldRefreshCnc = cncOn && urls.isNotEmpty() && (
+            forceAll || forceSource == "cnc" ||
+                !File(filesDir, "catalog_cache.json").exists() ||
+                settings.catalogSchemaVersion < 6 ||
+                CatalogRepository.shouldRefresh(
+                    nowMs = System.currentTimeMillis(),
+                    lastSyncMs = settings.lastSyncMs,
+                    interval = settings.refreshInterval,
+                    hasCache = true
+                )
             )
-            mainHandler.post {
-                if (seq != sourceRefreshSeq.get()) return@post
-                epgGridAttemptedKeys.clear()
-                settings.lastSyncMs = System.currentTimeMillis()
-                settings.catalogSchemaVersion = 6
-                applyLoadedChannels(combined, autoTuneIfIdle = currentChannel == null)
-                settingsOverlay.refreshValuesIfVisible()
-                if (combined.isNotEmpty()) {
-                    if (showFeedback) showToast("Synced ${combined.size} channels")
-                } else {
-                    val err = cncRes.exceptionOrNull() ?: jioRes.exceptionOrNull()
-                    if (showFeedback) showToast(err?.message ?: "No channels active — enable a source")
+        val forceJio = forceAll || forceSource == "jio"
+        val forceSamsung = forceAll || forceSource == "samsung"
+        val forceXiaomi = forceAll || forceSource == "xiaomi"
+        val forceTcl = forceAll || forceSource == "tcl"
+        val forceIptvOrg = forceAll || forceSource == "iptvorg"
+        val forceCustom = forceAll || forceSource == "custom"
+        val indianXmltv = jioOn || cncOn || zeeOn || iptvOrgOn
+        epgRepository.setEnabledSources(
+            indianXmltv = indianXmltv,
+            samsung = samsungOn,
+            samsungReg = samsungRegion,
+            tcl = tclOn,
+            tclReg = tclRegion
+        )
+        epgRepository.setXiaomiRegion(xiaomiRegion)
+        val hideUnavailableCnc = settings.cncHideUnavailable
+        bgExecutor.execute {
+            val pool = Executors.newFixedThreadPool(4)
+            try {
+                val cncFuture = pool.submit(Callable {
+                    if (shouldRefreshCnc) repository.refreshFromManifests(urls) else Result.success(repository.loadCachedCatalogs())
+                })
+                val jioFuture = pool.submit(Callable {
+                    if (jioOn || zeeOn) {
+                        JioApiClient.getMobileChannelList(filesDir, forceNetwork = forceJio, includeZee = zeeOn)
+                    } else Result.success(emptyList())
+                })
+                val customFuture = pool.submit(Callable {
+                    CustomPlaylistRepository.loadAll(filesDir, playlists, forceNetwork = forceCustom)
+                })
+                val samsungFuture = pool.submit(Callable {
+                    if (samsungOn) {
+                        SamsungTvPlusRepository.loadChannels(filesDir, samsungRegion, forceNetwork = forceSamsung).also {
+                            epgRepository.setInlinePrograms(SamsungTvPlusRepository.getInlineEpg())
+                        }
+                    } else emptyList()
+                })
+                val xiaomiFuture = pool.submit(Callable {
+                    if (xiaomiOn) FastM3uSourceRepository.loadXiaomiChannels(filesDir, forceNetwork = forceXiaomi, region = xiaomiRegion) else emptyList()
+                })
+                val tclFuture = pool.submit(Callable {
+                    if (tclOn) FastM3uSourceRepository.loadTclChannels(filesDir, forceNetwork = forceTcl, region = tclRegion) else emptyList()
+                })
+                val iptvOrgFuture = pool.submit(Callable {
+                    if (iptvOrgOn) PublicIptvRepository.loadChannels(filesDir, region = iptvOrgRegion, forceNetwork = forceIptvOrg) else emptyList()
+                })
+
+                val cncRes = cncFuture.get()
+                val cncChannels = if (cncOn) (cncRes.getOrNull() ?: repository.loadCachedCatalogs()) else emptyList()
+                if (cncOn && hideUnavailableCnc && cncChannels.isNotEmpty() && (forceAll || shouldRefreshCnc)) {
+                    scheduleCncHealthProbe(cncChannels, force = forceAll)
                 }
+                val effectiveCncOn = cncOn && (!hideUnavailableCnc || cncReachable != false)
+                val jioRes = jioFuture.get()
+                val jioChannels = if (jioOn || zeeOn) {
+                    jioRes.getOrNull() ?: JioApiClient.readChannelCache(filesDir, includeZee = zeeOn)
+                } else emptyList()
+                val customChannels = customFuture.get()
+                val samsungChannels = samsungFuture.get()
+                val xiaomiChannels = xiaomiFuture.get()
+                val tclChannels = tclFuture.get()
+                val iptvOrgChannels = iptvOrgFuture.get()
+
+                val combined = ChannelCatalogMerger.merge(
+                    cncChannels = cncChannels,
+                    jioChannels = jioChannels,
+                    isJioLoggedIn = loggedIn,
+                    notInPlanIds = notInPlan,
+                    jioEnabled = jioOn,
+                    cncEnabled = effectiveCncOn,
+                    zeeEnabled = zeeOn,
+                    hideNotInPlan = hideNip,
+                    extraChannels = samsungChannels + xiaomiChannels + tclChannels + iptvOrgChannels + customChannels,
+                    useStbNumbers = useStb,
+                    numberMapFile = numMapFile,
+                    tataPlayNumbers = tpMap
+                )
+                if (tclOn) {
+                    startXmltvPreload()
+                }
+                mainHandler.post {
+                    if (seq != sourceRefreshSeq.get()) return@post
+                    epgGridAttemptedKeys.clear()
+                    if (forceAll || shouldRefreshCnc || settings.lastSyncMs == 0L) {
+                        settings.lastSyncMs = System.currentTimeMillis()
+                    }
+                    settings.catalogSchemaVersion = 6
+                    applyLoadedChannels(combined, autoTuneIfIdle = currentChannel == null)
+                    settingsOverlay.refreshValuesIfVisible()
+                    if (combined.isNotEmpty()) {
+                        if (showFeedback) showToast("Synced ${combined.size} channels")
+                    } else {
+                        val err = cncRes.exceptionOrNull() ?: jioRes.exceptionOrNull()
+                        if (showFeedback) showToast(err?.message ?: "No channels active — enable a source")
+                    }
+                }
+            } finally {
+                pool.shutdown()
+            }
+        }
+    }
+
+    private fun scheduleCncHealthProbe(cncChannels: List<Channel>, force: Boolean) {
+        if (!settings.cncVerseEnabled || !settings.cncHideUnavailable) return
+        val now = System.currentTimeMillis()
+        val ttl = if (cncReachable == false) CNC_RETRY_TTL_MS else CNC_PROBE_TTL_MS
+        if (!force && cncReachable != null && (now - cncLastProbeMs) < ttl) return
+        if (!cncProbeInFlight.compareAndSet(false, true)) return
+        val prev = cncReachable
+        gridEpgExecutor.execute {
+            try {
+                val ok = StreamResolver.probeCncVerseReachable(cncChannels)
+                android.util.Log.i("CncProbe", "reachable=$ok prev=$prev channels=${cncChannels.size}")
+                cncReachable = ok
+                cncLastProbeMs = System.currentTimeMillis()
+                mainHandler.post {
+                    settingsOverlay.refreshValuesIfVisible()
+                    if (prev != ok) {
+                        reloadCatalogsQuick(forcePlaylistsNetwork = false)
+                    }
+                }
+            } finally {
+                cncProbeInFlight.set(false)
             }
         }
     }
 
     private fun applyLoadedChannels(channels: List<Channel>, autoTuneIfIdle: Boolean) {
         allChannels = channels
+        initialCatalogLoadComplete = true
+        if (!xmltvPreloadScheduled) {
+            xmltvPreloadScheduled = true
+            mainHandler.postDelayed({ startXmltvPreload() }, 4_000L)
+        }
         val freshCategories = repository.buildCategories(
             channels = allChannels,
             excludedLanguages = settings.excludedLanguages,
@@ -1748,6 +2018,13 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             val lastName = settings.lastChannelNormalizedName
             val initial = visibleChannels.firstOrNull { it.normalizedName == lastName } ?: visibleChannels.first()
             tuneChannel(initial, preferredLangOverride(initial))
+        }
+        val deferred = pendingOpenRequest
+        if (deferred != null && allChannels.isNotEmpty() &&
+            uiState != UiState.SETTINGS && uiState != UiState.SETUP && uiState != UiState.DONATE
+        ) {
+            pendingOpenRequest = null
+            openChannelList(deferred.first, deferred.second, deferred.third)
         }
     }
 
@@ -1893,6 +2170,12 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     }
 
     private fun openChannelList(mode: FilterMode, label: String, fromLang: Boolean) {
+        if (!initialCatalogLoadComplete && allChannels.isEmpty()) {
+            pendingOpenRequest = Triple(mode, label, fromLang)
+            showToast("Loading channels...")
+            return
+        }
+        pendingOpenRequest = null
         val list = repository.filterChannels(
             channels = allChannels,
             filterMode = mode,
@@ -1914,7 +2197,26 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         portraitHeaderTitle.text = label
         portraitSearchContainer.visibility = View.GONE
         channelAdapter.submit(list, currentChannel?.normalizedName, settings.favourites)
+        startXmltvPreload()
         setUiState(UiState.CHANNEL_LIST)
+    }
+
+    private fun startXmltvPreload() {
+        if (isFinishing || isDestroyed) return
+        xmltvExecutor.execute {
+            epgRepository.preloadXmltv {
+                mainHandler.post {
+                    epgGridAttemptedKeys.clear()
+                    if (uiState == UiState.CHANNEL_LIST && !isPhonePortrait()) {
+                        epgGridAdapter.notifyDataSetChanged()
+                    }
+                    val cur = currentChannel
+                    if (cur != null && channelEpgPrograms.isEmpty()) {
+                        fetchEpgForChannel(cur)
+                    }
+                }
+            }
+        }
     }
 
     private fun onFiltersUpdated() {
@@ -1941,12 +2243,12 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val attemptKey = "${ch.normalizedName}|$jioId"
         if (!epgGridAttemptedKeys.add(attemptKey)) return
         val preferNative = jioId.isNotBlank() && jioId.all { it.isDigit() }
-        if (!preferNative && jioId.startsWith("sam:")) return
         gridEpgExecutor.execute {
             val (programs, _) = epgRepository.getDayProgramsForChannel(
                 jioChannelId = jioId,
                 channelName = ch.name,
-                preferNativeJio = preferNative
+                preferNativeJio = preferNative,
+                allowXmltvLoad = false
             )
             if (programs.isNotEmpty()) {
                 mainHandler.post {
@@ -2168,7 +2470,18 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         sb.appendLine("Quality: ${if (snap != null) playerManager.currentSelectedHeightLabel() else if (ch.isHd) "HD" else "SD"}$resSuffix")
         sb.appendLine("HD: ${if (ch.isHd) "Yes" else "No"} · Catch-up: ${if (ch.isCatchup) "Yes" else "No"}")
         sb.appendLine("Plan Status: $planStatus")
-        if (jioId.isNotBlank()) sb.appendLine("Jio Channel ID: $jioId")
+        if (jioId.isNotBlank()) {
+            when {
+                jioId.startsWith(XiaomiTvPlusRepository.EPG_PREFIX) ->
+                    sb.appendLine("Xiaomi TV+ ID: ${jioId.removePrefix(XiaomiTvPlusRepository.EPG_PREFIX)}")
+                jioId.startsWith(TclChannelRepository.ID_PREFIX) ->
+                    sb.appendLine("TCL Video ID: ${jioId.removePrefix(TclChannelRepository.ID_PREFIX)}")
+                jioId.startsWith("sam:") ->
+                    sb.appendLine("Samsung TV+ ID: ${jioId.removePrefix("sam:")}")
+                else ->
+                    sb.appendLine("Jio Channel ID: $jioId")
+            }
+        }
         val nowMs = System.currentTimeMillis()
         val epgProgs = if (currentChannel?.normalizedName == ch.normalizedName && channelEpgPrograms.isNotEmpty()) {
             channelEpgPrograms
@@ -2241,29 +2554,200 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         }
 
         val infoText = sb.toString().trim()
+        val d = resources.displayMetrics.density
+        val pad = (18f * d).roundToInt()
+        val smallPad = (12f * d).roundToInt()
+        val dialogBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 16f * d
+            setColor(Color.parseColor("#F5101620"))
+            setStroke((1f * d).roundToInt(), Color.parseColor("#33FFFFFF"))
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = dialogBg
+            setPadding(pad, pad, pad, smallPad)
+        }
+
+        val titleView = TextView(this).apply {
+            text = "${ch.number}. ${ch.name}"
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, 0, 0, (10f * d).roundToInt())
+        }
+        container.addView(
+            titleView,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
+
+        val dividerTop = View(this).apply { setBackgroundColor(Color.parseColor("#26FFFFFF")) }
+        container.addView(dividerTop, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (1f * d).roundToInt().coerceAtLeast(1)))
+
+        val scrollId = View.generateViewId()
         val infoView = TextView(this).apply {
             text = infoText
             setTextColor(Color.parseColor("#E6FFFFFF"))
             textSize = 12.5f
-            setTextIsSelectable(true)
-            val pad = (18f * resources.displayMetrics.density).roundToInt()
-            setPadding(pad, pad, pad, pad)
-        }
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#FF101620"))
-            addView(infoView)
+            setLineSpacing(2f * d, 1.15f)
+            setTextIsSelectable(!isTvDevice)
+            setPadding(smallPad, smallPad, smallPad, smallPad)
         }
 
-        AlertDialog.Builder(this)
-            .setTitle("${ch.number}. ${ch.name}")
-            .setView(scroll)
-            .setPositiveButton("Copy Text") { _, _ ->
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("Channel Info", infoText))
-                showToast("Channel info copied")
+        val scrollNormalBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 10f * d
+            setColor(Color.parseColor("#40000000"))
+            setStroke((1f * d).roundToInt(), Color.parseColor("#1AFFFFFF"))
+        }
+        val scrollFocusedBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 10f * d
+            setColor(Color.parseColor("#55000000"))
+            setStroke((2f * d).roundToInt().coerceAtLeast(2), currentAccentColor)
+        }
+
+        val scrollStepPx = (96f * d).roundToInt()
+        val scroll = ScrollView(this).apply {
+            id = scrollId
+            background = scrollNormalBg
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = false
+            isFocusable = true
+            isFocusableInTouchMode = true
+            if (isTvDevice) {
+                descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             }
-            .setNegativeButton("Close", null)
-            .show()
+            addView(
+                infoView,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT)
+            )
+            setOnFocusChangeListener { _, hasFocus ->
+                background = if (hasFocus) scrollFocusedBg else scrollNormalBg
+            }
+            setOnKeyListener { v, keyCode, event ->
+                if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                val sv = v as ScrollView
+                when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (sv.canScrollVertically(1)) {
+                            sv.smoothScrollBy(0, scrollStepPx)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    KeyEvent.KEYCODE_DPAD_UP -> {
+                        if (sv.canScrollVertically(-1)) {
+                            sv.smoothScrollBy(0, -scrollStepPx)
+                            true
+                        } else {
+                            true
+                        }
+                    }
+                    KeyEvent.KEYCODE_PAGE_DOWN -> {
+                        sv.smoothScrollBy(0, (sv.height * 0.8f).roundToInt().coerceAtLeast(scrollStepPx))
+                        true
+                    }
+                    KeyEvent.KEYCODE_PAGE_UP -> {
+                        sv.smoothScrollBy(0, -(sv.height * 0.8f).roundToInt().coerceAtLeast(scrollStepPx))
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+        val scrollLp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+            topMargin = (10f * d).roundToInt()
+            bottomMargin = (12f * d).roundToInt()
+        }
+        container.addView(scroll, scrollLp)
+
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        }
+
+        val pillR = 20f * d
+        val pillHPad = (16f * d).roundToInt()
+        val pillVPad = (8f * d).roundToInt()
+        val normalPillBg = Color.parseColor("#2EFFFFFF")
+        val pillTextColors = AccentStyler.pillTextColor(currentAccentColor)
+        fun makeActionPill(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 13.5f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(pillTextColors)
+            background = AccentStyler.pillBackground(currentAccentColor, pillR, normalPillBg)
+            setPadding(pillHPad, pillVPad, pillHPad, pillVPad)
+            gravity = Gravity.CENTER
+            isFocusable = true
+            isFocusableInTouchMode = false
+            isClickable = true
+            nextFocusUpId = scrollId
+            setOnClickListener { onClick() }
+        }
+
+        val dialog = AlertDialog.Builder(this).setView(container).create()
+
+        var firstBtn: View? = null
+        if (primaryCopyUrl.isNotBlank()) {
+            val copyUrlBtn = makeActionPill("Copy URL") {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("Stream URL", primaryCopyUrl))
+                showToast("Stream URL copied")
+            }
+            val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = (10f * d).roundToInt()
+            }
+            footer.addView(copyUrlBtn, lp)
+            firstBtn = copyUrlBtn
+        }
+
+        val copyAllBtn = makeActionPill("Copy All") {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("Channel Info", infoText))
+            showToast("Channel info copied")
+        }
+        footer.addView(
+            copyAllBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = (10f * d).roundToInt()
+            }
+        )
+        if (firstBtn == null) firstBtn = copyAllBtn
+
+        val closeBtn = makeActionPill("Close") { dialog.dismiss() }
+        footer.addView(
+            closeBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
+
+        container.addView(
+            footer,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
+
+        dialog.setOnShowListener {
+            val dm = resources.displayMetrics
+            val targetW = (dm.widthPixels * if (isTvDevice) 0.72f else 0.92f).roundToInt()
+            val targetH = (dm.heightPixels * 0.78f).roundToInt()
+            dialog.window?.apply {
+                setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                setLayout(targetW, targetH)
+            }
+            scroll.post {
+                if (scroll.canScrollVertically(1) || isTvDevice) {
+                    scroll.requestFocus()
+                } else {
+                    (firstBtn ?: closeBtn).requestFocus()
+                }
+            }
+        }
+        dialog.show()
     }
 
     private fun jumpToChannelNumber(number: Int) {
@@ -2691,13 +3175,23 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     }
 
     private fun updateVideoSurfaceAndBlur() {
-        if (playerSurface.visibility != View.VISIBLE) {
-            playerSurface.visibility = View.VISIBLE
+        val useTex = settings.useTextureView
+        if (useTex) {
+            if (playerTexture.visibility != View.VISIBLE) {
+                playerTexture.visibility = View.VISIBLE
+            }
+            if (playerSurface.visibility != View.GONE) {
+                playerSurface.visibility = View.GONE
+            }
+        } else {
+            if (playerSurface.visibility != View.VISIBLE) {
+                playerSurface.visibility = View.VISIBLE
+            }
+            if (playerTexture.visibility != View.GONE) {
+                playerTexture.visibility = View.GONE
+            }
         }
-        if (playerTexture.visibility != View.GONE) {
-            playerTexture.visibility = View.GONE
-        }
-        playerManager.setUseTextureView(false)
+        playerManager.setUseTextureView(useTex)
     }
 
     private fun resetBannerAutoHide() {
@@ -3152,8 +3646,31 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         else String.format(Locale.US, "%02d:%02d", m, s)
     }
 
-    private fun stableNumberMapFile(useStbNumbers: Boolean): File =
-        File(filesDir, if (useStbNumbers) "stable_channel_numbers_stb.json" else "stable_channel_numbers.json")
+    private val tataPlayNumberMap: Map<String, Int> by lazy {
+        try {
+            val raw = assets.open("tataplay_numbers.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val obj = org.json.JSONObject(raw)
+            val map = HashMap<String, Int>(obj.length())
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optInt(k, 0)
+                if (v in 1..9999) map[k] = v
+            }
+            map
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun stableNumberMapFile(mode: ChannelNumbering): File = File(
+        filesDir,
+        when (mode) {
+            ChannelNumbering.JIO_ID -> "stable_channel_numbers.json"
+            ChannelNumbering.JIO_STB -> "stable_channel_numbers_stb.json"
+            ChannelNumbering.TATA_PLAY -> "stable_channel_numbers_tataplay.json"
+        }
+    )
 
     override fun onNeedsCatalogRefresh() {
         val now = System.currentTimeMillis()
@@ -3219,7 +3736,11 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val active = listOfNotNull(
             if (settings.jioTvEnabled && settings.isJioLoggedIn) "JioTV" else null,
             if (settings.zeeRepoEnabled) "ZeeRepo" else null,
-            if (settings.cncVerseEnabled) "CNCVerse" else null,
+            when {
+                !settings.cncVerseEnabled -> null
+                settings.cncHideUnavailable && cncReachable == false -> "CNCVerse (hidden)"
+                else -> "CNCVerse"
+            },
             if (settings.samsungTvEnabled) "Samsung TV+" else null,
             if (settings.xiaomiTvEnabled) "Xiaomi TV+" else null,
             if (settings.tclTvEnabled) "TCL Channel" else null,
@@ -3229,12 +3750,21 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         return "Loaded ${allChannels.size} channels · Active: $active"
     }
 
+    override fun getCncProbeStatus(): String = when {
+        !settings.cncHideUnavailable -> "Off"
+        cncProbeInFlight.get() -> "Checking..."
+        cncReachable == true -> "On · Online"
+        cncReachable == false -> "On · Hidden"
+        else -> "On · Checking..."
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         mainHandler.removeCallbacksAndMessages(null)
         bgExecutor.shutdownNow()
         bannerEpgExecutor.shutdownNow()
         gridEpgExecutor.shutdownNow()
+        xmltvExecutor.shutdownNow()
         recorder.release()
         donateOverlay.release()
         setupOverlay.release()
@@ -3264,5 +3794,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         private const val REQ_VOICE_SEARCH = 2001
         private const val REQ_STORAGE_PERM = 2002
         private const val TV_GUIDE_TIMEOUT_MS = 10_000L
+        private const val CNC_PROBE_TTL_MS = 5L * 60L * 1000L
+        private const val CNC_RETRY_TTL_MS = 60L * 1000L
     }
 }

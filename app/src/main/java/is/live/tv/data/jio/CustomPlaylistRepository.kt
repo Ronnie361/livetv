@@ -18,7 +18,12 @@ object CustomPlaylistRepository {
     private const val MAX_CHANNELS_PER_PLAYLIST = 2_500
     private const val CACHE_TTL_MS = 12L * 60L * 60L * 1000L
 
-    fun loadAll(cacheDir: File, playlists: List<PlaylistConfig>, forceNetwork: Boolean = false): List<Channel> {
+    fun loadAll(
+        cacheDir: File,
+        playlists: List<PlaylistConfig>,
+        forceNetwork: Boolean = false,
+        cacheOnly: Boolean = false
+    ): List<Channel> {
         val enabled = playlists.filter { it.enabled && it.url.isNotBlank() }
         if (enabled.isEmpty()) return emptyList()
 
@@ -28,15 +33,20 @@ object CustomPlaylistRepository {
 
         val out = ArrayList<Channel>()
         for (pl in enabled) {
-            out.addAll(loadOne(cacheDir, pl, forceNetwork))
+            out.addAll(loadOne(cacheDir, pl, forceNetwork, cacheOnly))
         }
         return out
     }
 
-    private fun loadOne(cacheDir: File, pl: PlaylistConfig, forceNetwork: Boolean): List<Channel> {
+    private fun loadOne(
+        cacheDir: File,
+        pl: PlaylistConfig,
+        forceNetwork: Boolean,
+        cacheOnly: Boolean
+    ): List<Channel> {
         val cacheFile = File(cacheDir, "custom_pl_${pl.id}.m3u")
         val stale = !cacheFile.exists() || (System.currentTimeMillis() - cacheFile.lastModified()) > CACHE_TTL_MS
-        val text = if (forceNetwork || stale) {
+        val text = if (!cacheOnly && (forceNetwork || stale)) {
             downloadM3u(pl.url.trim())?.also {
                 ZeeRepository.writeFileAtomically(cacheFile, it)
             } ?: cacheFile.takeIf { it.exists() }?.readText(Charsets.UTF_8).orEmpty()

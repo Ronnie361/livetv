@@ -20,6 +20,7 @@ import `is`.live.tv.data.jio.SamsungTvPlusRepository
 import `is`.live.tv.data.jio.ZeeRepository
 import `is`.live.tv.data.model.AspectMode
 import `is`.live.tv.data.model.BufferPreset
+import `is`.live.tv.data.model.ChannelNumbering
 import `is`.live.tv.data.model.LiveEdgeOffset
 import `is`.live.tv.data.model.PlaylistConfig
 import `is`.live.tv.data.model.RefreshInterval
@@ -52,21 +53,26 @@ class SettingsOverlay(
     private val onRequestJioLogin: () -> Unit = {},
     private val onJioAccountChanged: () -> Unit = {},
     private val onSourcesChanged: () -> Unit = {},
+    private val onRefreshSource: (String) -> Unit = {},
     private val onRefreshZeeRepo: () -> Unit = {},
     private val onPlaylistsChanged: (forceNetwork: Boolean) -> Unit = {},
     private val onBannerButtonsChanged: () -> Unit = {},
-    private val onSubtitleStyleChanged: () -> Unit = {}
+    private val onSubtitleStyleChanged: () -> Unit = {},
+    private val onSourceOrderChanged: () -> Unit = {},
+    private val onCncHideUnavailableChanged: () -> Unit = {}
 ) {
 
     interface Host {
         fun getAllDiscoveredLanguages(): List<String>
         fun getAllDiscoveredCategories(): List<String>
         fun getChannelCountSummary(): String
+        fun getCncProbeStatus(): String = ""
     }
 
     private enum class Page {
         ROOT,
         SOURCES,
+        SOURCE_ORDER,
         SOURCE_JIOTV,
         SOURCE_CNCVERSE,
         SOURCE_ZEEREPO,
@@ -92,6 +98,7 @@ class SettingsOverlay(
     private var regionPickerTarget: Page = Page.SOURCE_SAMSUNG
     private var movingCategory: String? = null
     private var movingButtonKey: String? = null
+    private var movingSourceKey: String? = null
     private var movingEnteredAtMs: Long = 0L
     private var movingConfirmedAtMs: Long = 0L
     private var swallowKeyUpAfterLongPress: Boolean = false
@@ -107,7 +114,7 @@ class SettingsOverlay(
     private val adapter = SimplePillAdapter(
         onItemClick = { item -> handleItemClick(item) },
         onItemFocused = { item ->
-            if (movingCategory == null && movingButtonKey == null) {
+            if (movingCategory == null && movingButtonKey == null && movingSourceKey == null) {
                 detailTitle.text = item.title
                 detailHint.text = item.detailHint
             }
@@ -144,6 +151,7 @@ class SettingsOverlay(
     fun hide() {
         movingCategory = null
         movingButtonKey = null
+        movingSourceKey = null
         swallowKeyUpAfterLongPress = false
         swallowKeyUpAfterConfirm = false
         currentPage = Page.ROOT
@@ -168,13 +176,21 @@ class SettingsOverlay(
             renderPage(Page.BANNER_BUTTONS, resetFocus = false, focusItemId = prevKey?.let { "banner_btn:$it" })
             return true
         }
+        if (movingSourceKey != null) {
+            val prevKey = movingSourceKey
+            movingSourceKey = null
+            swallowKeyUpAfterLongPress = false
+            swallowKeyUpAfterConfirm = false
+            renderPage(Page.SOURCE_ORDER, resetFocus = false, focusItemId = prevKey?.let { "src_order:$it" })
+            return true
+        }
         when (currentPage) {
             Page.ROOT -> {
                 hide()
                 onClose()
             }
             Page.SOURCES, Page.DISPLAY, Page.PLAYBACK, Page.CREDITS -> navigateTo(Page.ROOT)
-            Page.SOURCE_JIOTV, Page.SOURCE_CNCVERSE, Page.SOURCE_ZEEREPO,
+            Page.SOURCE_ORDER, Page.SOURCE_JIOTV, Page.SOURCE_CNCVERSE, Page.SOURCE_ZEEREPO,
             Page.SOURCE_SAMSUNG, Page.SOURCE_XIAOMI, Page.SOURCE_TCL,
             Page.SOURCE_IPTV_ORG, Page.SOURCE_PLAYLISTS -> navigateTo(Page.SOURCES)
             Page.REGION_PICKER -> navigateTo(regionPickerTarget)
@@ -193,6 +209,7 @@ class SettingsOverlay(
     private fun navigateTo(page: Page) {
         movingCategory = null
         movingButtonKey = null
+        movingSourceKey = null
         swallowKeyUpAfterLongPress = false
         swallowKeyUpAfterConfirm = false
         currentPage = page
@@ -293,13 +310,13 @@ class SettingsOverlay(
                         "open_src_xiaomi",
                         "Xiaomi TV+",
                         if (settings.xiaomiTvEnabled) "Enabled" else "Disabled",
-                        "Public FAST live TV playlist from apsattv.com/xiaomi.m3u (no login required; some feeds are region-restricted)."
+                        "Direct Xiaomi TV+ live catalog & EPG API with apsattv.com fallback (no login required)."
                     ),
                     SimplePillItem(
                         "open_src_tcl",
                         "TCL Channel",
                         if (settings.tclTvEnabled) "Enabled" else "Disabled",
-                        "Public FAST live TV playlist from apsattv.com/tclplus.m3u (no login required; region filter available)."
+                        "Direct TCL Channel Waterfall live API supplemented by apsattv.com/tclplus.m3u (no login required)."
                     ),
                     SimplePillItem(
                         "open_src_iptvorg",
@@ -312,7 +329,38 @@ class SettingsOverlay(
                         "Custom Playlists (M3U)",
                         if (plCount > 0) "Enabled" else "Disabled",
                         "Import your own HTTP/HTTPS M3U or M3U8 IPTV playlists ($plCount active; supports ClearKey, Widevine, and custom headers)."
+                    ),
+                    SimplePillItem(
+                        "open_source_order",
+                        "Source Priority Order",
+                        "${settings.sourceOrder.firstOrNull().orEmpty()} first",
+                        "Choose which source loads first when a channel exists in multiple providers. Higher sources are tried first; CNCVerse sits last by default."
                     )
+                )
+            }
+            Page.SOURCE_ORDER -> {
+                headerTitle.text = "Source Priority Order"
+                subtitleView.text = "Higher sources try first · Tap or long-press to move"
+                val order = settings.sourceOrder
+                val items = order.mapIndexed { idx, key ->
+                    val label = SettingsStore.SOURCE_ORDER_LABELS[key] ?: key
+                    val isMoving = movingSourceKey == key
+                    SimplePillItem(
+                        id = "src_order:$key",
+                        title = "${idx + 1}. $label",
+                        value = if (isMoving) "↕ MOVING" else "",
+                        detailHint = if (isMoving) {
+                            "Moving $label — Press ▲ / ▼ (or tap another row) to place it, then OK to save."
+                        } else {
+                            "OK or Long-press OK: Move $label up or down in priority order.\n\nWhen a channel has multiple sources, higher entries are tried first."
+                        }
+                    )
+                }
+                items + SimplePillItem(
+                    "reset_source_order",
+                    "Reset Default Order",
+                    "",
+                    "Restores default order with official and direct FAST sources first and CNCVerse last."
                 )
             }
             Page.SOURCE_JIOTV -> {
@@ -398,6 +446,12 @@ class SettingsOverlay(
                         "Include CNCVerse addon channels and use them as fallback streams."
                     ),
                     SimplePillItem(
+                        "toggle_cnc_hide_unavailable",
+                        "Hide When Unavailable",
+                        if (settings.cncHideUnavailable) host?.getCncProbeStatus().orEmpty().ifBlank { "On" } else "Off",
+                        "Tests CNCVerse streams in the background. When unreachable, CNCVerse-only channels are hidden while JioTV, ZeeRepo, Samsung, Xiaomi, TCL, Public IPTV, and Custom Playlists stay visible."
+                    ),
+                    SimplePillItem(
                         "manifest_urls",
                         "Manifest URLs",
                         "${settings.manifestUrls.size} saved",
@@ -466,49 +520,49 @@ class SettingsOverlay(
             }
             Page.SOURCE_XIAOMI -> {
                 headerTitle.text = "Xiaomi TV+"
-                subtitleView.text = "Public FAST live TV playlist"
+                subtitleView.text = "Direct FAST live catalog and EPG"
                 listOf(
                     SimplePillItem(
                         "toggle_src_xiaomi",
                         "Enable Xiaomi TV+",
                         if (settings.xiaomiTvEnabled) "On" else "Off",
-                        "Adds public Xiaomi TV+ FAST channels from apsattv.com/xiaomi.m3u. Matching channels merge automatically."
+                        "Loads live channels and EPG directly from Xiaomi TV+ with apsattv.com/xiaomi.m3u as supplement and fallback. Matching channels merge automatically."
                     ),
                     SimplePillItem(
                         "xiaomi_region_pick",
                         "Region Filter",
                         FastM3uSourceRepository.regionLabel(settings.xiaomiRegion),
-                        "Filter Xiaomi TV+ playlist by region or show all regions."
+                        "Select the Xiaomi TV+ regional lineup or combine regions with All Regions."
                     ),
                     SimplePillItem(
                         "xiaomi_refresh",
                         "Refresh Xiaomi Lineup",
                         "",
-                        "Re-download the latest Xiaomi TV+ M3U playlist."
+                        "Re-download the latest Xiaomi TV+ guide catalog and fallback playlist."
                     )
                 )
             }
             Page.SOURCE_TCL -> {
                 headerTitle.text = "TCL Channel"
-                subtitleView.text = "Public FAST live TV playlist"
+                subtitleView.text = "Direct Waterfall API + FAST playlist"
                 listOf(
                     SimplePillItem(
                         "toggle_src_tcl",
                         "Enable TCL Channel",
                         if (settings.tclTvEnabled) "On" else "Off",
-                        "Adds public TCL Channel FAST channels from apsattv.com/tclplus.m3u. Matching channels merge automatically."
+                        "Loads live channels directly from TCL Channel's Waterfall API and supplements with apsattv.com/tclplus.m3u. Matching channels merge automatically."
                     ),
                     SimplePillItem(
                         "tcl_region_pick",
                         "Region Filter",
                         FastM3uSourceRepository.regionLabel(settings.tclRegion),
-                        "Filter TCL Channel playlist by region or show all regions."
+                        "Select the TCL Channel zone/region or show all regions."
                     ),
                     SimplePillItem(
                         "tcl_refresh",
                         "Refresh TCL Lineup",
                         "",
-                        "Re-download the latest TCL Channel M3U playlist."
+                        "Re-download the latest TCL Channel API lineup and fallback playlist."
                     )
                 )
             }
@@ -616,8 +670,8 @@ class SettingsOverlay(
                     SimplePillItem(
                         "channel_numbering",
                         "Channel Numbering",
-                        if (settings.useStbNumbers) "STB Number" else "JioTV ID",
-                        "Choose whether merged channels use JioTV's channel ID (e.g. 173 Aaj Tak) or Jio's STB number from v3.1 (e.g. 1001 Aaj Tak)."
+                        settings.channelNumbering.label,
+                        "Choose channel numbering: JioTV ID (e.g. 173 Aaj Tak), Jio STB Number (e.g. 1001), or Tata Play Number (e.g. 508 Aaj Tak HD, 115 Star Plus HD)."
                     ),
                     SimplePillItem(
                         "open_subtitles",
@@ -754,6 +808,12 @@ class SettingsOverlay(
                         "Buffer Profile",
                         settings.bufferPreset.label,
                         "Larger buffers reduce rebuffering on slow connections at the cost of slightly slower channel switches."
+                    ),
+                    SimplePillItem(
+                        "video_surface_mode",
+                        "Video Surface",
+                        if (settings.useTextureView) "TextureView" else "SurfaceView",
+                        "SurfaceView uses the hardware overlay plane for the smoothest 4K playback, though adb screenshots/screenrecord show black video on some TVs (even with FLAG_SECURE off). Switch to TextureView to allow screen capture."
                     )
                 )
             }
@@ -890,9 +950,11 @@ class SettingsOverlay(
         adapter.submitList(items)
         val activeMovingCat = movingCategory
         val activeMovingBtn = movingButtonKey
+        val activeMovingSrc = movingSourceKey
         val movingPos = when {
             activeMovingCat != null && page == Page.CATEGORIES -> items.indexOfFirst { it.id == "edit_cat:$activeMovingCat" }
             activeMovingBtn != null && page == Page.BANNER_BUTTONS -> items.indexOfFirst { it.id == "banner_btn:$activeMovingBtn" }
+            activeMovingSrc != null && page == Page.SOURCE_ORDER -> items.indexOfFirst { it.id == "src_order:$activeMovingSrc" }
             else -> -1
         }
 
@@ -945,6 +1007,44 @@ class SettingsOverlay(
             item.id == "open_src_tcl" -> navigateTo(Page.SOURCE_TCL)
             item.id == "open_src_iptvorg" -> navigateTo(Page.SOURCE_IPTV_ORG)
             item.id == "open_src_playlists" -> navigateTo(Page.SOURCE_PLAYLISTS)
+            item.id == "open_source_order" -> navigateTo(Page.SOURCE_ORDER)
+            item.id.startsWith("src_order:") -> {
+                val key = item.id.removePrefix("src_order:")
+                val now = SystemClock.uptimeMillis()
+                val activeMoving = movingSourceKey
+                if (activeMoving != null) {
+                    if (activeMoving == key && (swallowKeyUpAfterLongPress || (now - movingEnteredAtMs) < 450L)) {
+                        swallowKeyUpAfterLongPress = false
+                        return
+                    }
+                    swallowKeyUpAfterLongPress = false
+                    if (activeMoving != key) {
+                        val list = settings.sourceOrder.toMutableList()
+                        val fromIdx = list.indexOf(activeMoving)
+                        val toIdx = list.indexOf(key)
+                        if (fromIdx >= 0 && toIdx >= 0) {
+                            list.removeAt(fromIdx)
+                            list.add(toIdx, activeMoving)
+                            settings.sourceOrder = list
+                            onSourceOrderChanged()
+                        }
+                    }
+                    movingSourceKey = null
+                    movingConfirmedAtMs = now
+                    renderPage(Page.SOURCE_ORDER, resetFocus = false, focusItemId = "src_order:$activeMoving")
+                } else {
+                    if ((now - movingConfirmedAtMs) < 350L) return
+                    movingSourceKey = key
+                    movingEnteredAtMs = now
+                    renderPage(Page.SOURCE_ORDER, resetFocus = false, focusItemId = item.id)
+                }
+            }
+            item.id == "reset_source_order" -> {
+                movingSourceKey = null
+                settings.sourceOrder = SettingsStore.DEFAULT_SOURCE_ORDER
+                onSourceOrderChanged()
+                renderPage(Page.SOURCE_ORDER, resetFocus = true)
+            }
             item.id == "samsung_region_pick" -> {
                 regionPickerTarget = Page.SOURCE_SAMSUNG
                 navigateTo(Page.REGION_PICKER)
@@ -980,7 +1080,7 @@ class SettingsOverlay(
             }
             item.id == "iptvorg_refresh" -> {
                 settings.publicIptvEnabled = true
-                onSourcesChanged()
+                onRefreshSource("iptvorg")
                 renderPage(Page.SOURCE_IPTV_ORG, resetFocus = false)
             }
             item.id == "toggle_src_jio" -> {
@@ -1002,7 +1102,7 @@ class SettingsOverlay(
             }
             item.id == "samsung_refresh" -> {
                 settings.samsungTvEnabled = true
-                onSourcesChanged()
+                onRefreshSource("samsung")
                 renderPage(Page.SOURCE_SAMSUNG, resetFocus = false)
             }
             item.id == "toggle_src_xiaomi" -> {
@@ -1012,7 +1112,7 @@ class SettingsOverlay(
             }
             item.id == "xiaomi_refresh" -> {
                 settings.xiaomiTvEnabled = true
-                onSourcesChanged()
+                onRefreshSource("xiaomi")
                 renderPage(Page.SOURCE_XIAOMI, resetFocus = false)
             }
             item.id == "toggle_src_tcl" -> {
@@ -1022,11 +1122,13 @@ class SettingsOverlay(
             }
             item.id == "tcl_refresh" -> {
                 settings.tclTvEnabled = true
-                onSourcesChanged()
+                onRefreshSource("tcl")
                 renderPage(Page.SOURCE_TCL, resetFocus = false)
             }
             item.id == "channel_numbering" -> {
-                settings.useStbNumbers = !settings.useStbNumbers
+                val modes = ChannelNumbering.entries
+                val next = modes[(modes.indexOf(settings.channelNumbering) + 1) % modes.size]
+                settings.channelNumbering = next
                 onSourcesChanged()
                 renderPage(Page.DISPLAY, resetFocus = false)
             }
@@ -1050,6 +1152,11 @@ class SettingsOverlay(
             item.id == "toggle_src_cnc" -> {
                 settings.cncVerseEnabled = !settings.cncVerseEnabled
                 onSourcesChanged()
+                renderPage(Page.SOURCE_CNCVERSE, resetFocus = false)
+            }
+            item.id == "toggle_cnc_hide_unavailable" -> {
+                settings.cncHideUnavailable = !settings.cncHideUnavailable
+                onCncHideUnavailableChanged()
                 renderPage(Page.SOURCE_CNCVERSE, resetFocus = false)
             }
             item.id == "toggle_src_zee" -> {
@@ -1202,6 +1309,11 @@ class SettingsOverlay(
                 renderPage(Page.PLAYBACK, resetFocus = false)
                 onBufferSettingsChanged()
             }
+            item.id == "video_surface_mode" -> {
+                settings.useTextureView = !settings.useTextureView
+                renderPage(Page.PLAYBACK, resetFocus = false)
+                onPlaybackSettingsChanged()
+            }
             item.id.startsWith("edit_cat:") -> {
                 val cat = item.id.removePrefix("edit_cat:")
                 val now = SystemClock.uptimeMillis()
@@ -1285,6 +1397,15 @@ class SettingsOverlay(
             renderPage(Page.BANNER_BUTTONS, resetFocus = false, focusItemId = "banner_btn:$key")
             return true
         }
+        if (currentPage == Page.SOURCE_ORDER && item.id.startsWith("src_order:")) {
+            val key = item.id.removePrefix("src_order:")
+            movingSourceKey = key
+            movingEnteredAtMs = SystemClock.uptimeMillis()
+            swallowKeyUpAfterLongPress = true
+            swallowKeyUpAfterConfirm = false
+            renderPage(Page.SOURCE_ORDER, resetFocus = false, focusItemId = "src_order:$key")
+            return true
+        }
         if (currentPage == Page.SOURCE_PLAYLISTS && item.id.startsWith("pl_item:")) {
             val id = item.id.removePrefix("pl_item:")
             val pl = settings.customPlaylists.firstOrNull { it.id == id } ?: return false
@@ -1295,7 +1416,7 @@ class SettingsOverlay(
     }
 
     private fun handleItemKey(item: SimplePillItem, keyCode: Int, event: KeyEvent): Boolean {
-        if (currentPage != Page.CATEGORIES && currentPage != Page.BANNER_BUTTONS) return false
+        if (currentPage != Page.CATEGORIES && currentPage != Page.BANNER_BUTTONS && currentPage != Page.SOURCE_ORDER) return false
 
         if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
             if (event.action == KeyEvent.ACTION_UP) {
@@ -1312,20 +1433,27 @@ class SettingsOverlay(
 
         val isMovingCat = currentPage == Page.CATEGORIES && movingCategory != null
         val isMovingBtn = currentPage == Page.BANNER_BUTTONS && movingButtonKey != null
-        if (!isMovingCat && !isMovingBtn) return false
+        val isMovingSrc = currentPage == Page.SOURCE_ORDER && movingSourceKey != null
+        if (!isMovingCat && !isMovingBtn && !isMovingSrc) return false
         if (event.action != KeyEvent.ACTION_DOWN) return false
 
         return when (keyCode) {
             KeyEvent.KEYCODE_DPAD_UP -> {
                 swallowKeyUpAfterLongPress = false
-                if (isMovingCat) moveCategoryBy(movingCategory!!, -1)
-                else moveButtonBy(movingButtonKey!!, -1)
+                when {
+                    isMovingCat -> moveCategoryBy(movingCategory!!, -1)
+                    isMovingBtn -> moveButtonBy(movingButtonKey!!, -1)
+                    else -> moveSourceBy(movingSourceKey!!, -1)
+                }
                 true
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {
                 swallowKeyUpAfterLongPress = false
-                if (isMovingCat) moveCategoryBy(movingCategory!!, +1)
-                else moveButtonBy(movingButtonKey!!, +1)
+                when {
+                    isMovingCat -> moveCategoryBy(movingCategory!!, +1)
+                    isMovingBtn -> moveButtonBy(movingButtonKey!!, +1)
+                    else -> moveSourceBy(movingSourceKey!!, +1)
+                }
                 true
             }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
@@ -1334,18 +1462,39 @@ class SettingsOverlay(
                 if (swallowKeyUpAfterLongPress || elapsed < 350L) return true
                 swallowKeyUpAfterConfirm = true
                 movingConfirmedAtMs = SystemClock.uptimeMillis()
-                if (isMovingCat) {
-                    val cat = movingCategory!!
-                    movingCategory = null
-                    renderPage(Page.CATEGORIES, resetFocus = false, focusItemId = "edit_cat:$cat")
-                } else {
-                    val btn = movingButtonKey!!
-                    movingButtonKey = null
-                    renderPage(Page.BANNER_BUTTONS, resetFocus = false, focusItemId = "banner_btn:$btn")
+                when {
+                    isMovingCat -> {
+                        val cat = movingCategory!!
+                        movingCategory = null
+                        renderPage(Page.CATEGORIES, resetFocus = false, focusItemId = "edit_cat:$cat")
+                    }
+                    isMovingBtn -> {
+                        val btn = movingButtonKey!!
+                        movingButtonKey = null
+                        renderPage(Page.BANNER_BUTTONS, resetFocus = false, focusItemId = "banner_btn:$btn")
+                    }
+                    else -> {
+                        val src = movingSourceKey!!
+                        movingSourceKey = null
+                        renderPage(Page.SOURCE_ORDER, resetFocus = false, focusItemId = "src_order:$src")
+                    }
                 }
                 true
             }
             else -> false
+        }
+    }
+
+    private fun moveSourceBy(key: String, delta: Int) {
+        val list = settings.sourceOrder.toMutableList()
+        val idx = list.indexOf(key)
+        val target = idx + delta
+        if (idx >= 0 && target in list.indices) {
+            list[idx] = list[target]
+            list[target] = key
+            settings.sourceOrder = list
+            onSourceOrderChanged()
+            renderPage(Page.SOURCE_ORDER, resetFocus = false, focusItemId = "src_order:$key")
         }
     }
 

@@ -417,4 +417,44 @@ class StreamResolverTest {
         assertTrue(!JioLoadErrorHandlingPolicy.retryInsteadOfFallback(403, 1, 4, jioHost = false))
         assertEquals(androidx.media3.common.C.TIME_UNSET, JioLoadErrorHandlingPolicy.outsideRetryDelayMs(502, 1, isManifest = true))
     }
+
+    @Test
+    fun default_source_order_puts_cncverse_behind_fast_sources_and_honors_custom_order() {
+        val ch = Channel(
+            number = 173,
+            name = "Aaj Tak",
+            normalizedName = "aaj tak",
+            category = "News",
+            languages = listOf("Hindi"),
+            isHd = false,
+            poster = "",
+            sources = listOf(
+                StreamSource(
+                    addonBase = "https://cncverse.dpdns.org/u/tok",
+                    rawCncId = "cnc:aaj",
+                    provider = "JioTvPlus",
+                    streams = listOf(RawStreamSpec("https://cnc.example/aaj.m3u8", "Aaj Tak", "", "News", "", "", "", emptyMap()))
+                ),
+                StreamSource("", "", "TCLPlus", listOf(RawStreamSpec("https://tcl.example/aaj.m3u8", "Aaj Tak", "", "News", "", "", "", emptyMap()))),
+                StreamSource("", "", "XiaomiTV+", listOf(RawStreamSpec("https://xia.example/aaj.m3u8", "Aaj Tak", "", "News", "", "", "", emptyMap()))),
+                StreamSource("", "", "SamsungTV+", listOf(RawStreamSpec("https://sam.example/aaj.m3u8", "Aaj Tak", "", "News", "", "", "", emptyMap()))),
+                StreamSource("", "", "JioTV", emptyList(), jioChannelId = "173")
+            )
+        )
+
+        // Even with stale preferredProvider="JioTvPlus", CNCVerse must stay last under default order
+        val defaultCands = StreamResolver.buildDirectCandidates(ch, preferredProvider = "JioTvPlus", isJioLoggedIn = true)
+        assertEquals(
+            listOf("JioTV", "SamsungTV+", "XiaomiTV+", "TCLPlus", "JioTvPlus"),
+            defaultCands.map { it.provider }
+        )
+
+        // Custom order moves TCLPlus first and CNCVerse ahead of SamsungTV+
+        val customOrder = listOf("TCLPlus", "CNCVerse", "SamsungTV+", "XiaomiTV+", "JioTV", "ZeeRepo", "PublicIPTV", "Custom")
+        val customCands = StreamResolver.buildDirectCandidates(ch, isJioLoggedIn = true, sourceOrder = customOrder)
+        assertEquals(
+            listOf("TCLPlus", "JioTvPlus", "SamsungTV+", "XiaomiTV+", "JioTV"),
+            customCands.map { it.provider }
+        )
+    }
 }
