@@ -398,47 +398,56 @@ class EpgRepository(private val cacheDir: File) {
             }
 
             // Reclaim disk space from legacy uncompressed XMLTV dumps and disabled source caches.
-            val activeFiles = (fastGroups + largeGroups).map { it.first }.toHashSet()
+            val allGroups = fastGroups + largeGroups
+            val activeFiles = allGroups.map { it.first }.toHashSet()
             cleanupUnusedXmltvFiles(activeFiles)
 
-            for ((fileName, urls) in fastGroups) {
+            // 1. Fast offline pass: load ALL existing local TSV caches immediately (0 network wait!)
+            var loadedLocalAny = false
+            for ((fileName, _) in allGroups) {
                 val f = File(cacheDir, fileName)
-                val stale = !f.exists() || f.length() == 0L || (now - f.lastModified()) > XMLTV_TTL_MS
-                if (stale) {
-                    for (feedUrl in urls) {
-                        if (downloadXmltvCompact(feedUrl, f, now)) break
-                    }
-                }
                 if (f.exists() && f.length() > 0L) {
                     parseCompactTsvInto(f, now, mergedById, mergedIdToNames)
+                    loadedLocalAny = true
                 }
             }
-            if (mergedById.isNotEmpty()) {
+            if (loadedLocalAny && mergedById.isNotEmpty()) {
                 publishXmltv(mergedById, mergedIdToNames, now, onBatchReady)
             }
 
-            if (largeGroups.isNotEmpty()) {
-                for ((fileName, urls) in largeGroups) {
-                    val f = File(cacheDir, fileName)
-                    val stale = !f.exists() || f.length() == 0L || (now - f.lastModified()) > XMLTV_TTL_MS
-                    if (stale) {
-                        for (feedUrl in urls) {
-                            if (downloadXmltvCompact(feedUrl, f, now)) break
-                        }
-                    }
-                    if (f.exists() && f.length() > 0L) {
-                        parseCompactTsvInto(f, now, mergedById, mergedIdToNames)
-                    }
-                }
-                if (mergedById.isNotEmpty()) {
-                    publishXmltv(mergedById, mergedIdToNames, now, onBatchReady)
-                }
-            }
+            // 2. Network pass: only download feeds that are missing or stale (> 24h), fast feeds first.
+            suspendOrDownload(fastGroups, now, mergedById, mergedIdToNames, onBatchReady)
+            suspendOrDownload(largeGroups, now, mergedById, mergedIdToNames, onBatchReady)
             if (mergedById.isEmpty()) {
                 xmltvMap = emptyMap()
                 xmltvByName = emptyMap()
                 xmltvLoadedAtMs = now
             }
+        }
+    }
+
+    private fun suspendOrDownload(
+        groups: List<Pair<String, List<String>>>,
+        now: Long,
+        mergedById: HashMap<String, MutableList<EpgProgram>>,
+        mergedIdToNames: HashMap<String, MutableList<String>>,
+        onBatchReady: (() -> Unit)?
+    ) {
+        var updated = false
+        for ((fileName, urls) in groups) {
+            val f = File(cacheDir, fileName)
+            val stale = !f.exists() || f.length() == 0L || (now - f.lastModified()) > XMLTV_TTL_MS
+            if (!stale) continue
+            for (feedUrl in urls) {
+                if (downloadXmltvCompact(feedUrl, f, now)) {
+                    parseCompactTsvInto(f, now, mergedById, mergedIdToNames)
+                    updated = true
+                    break
+                }
+            }
+        }
+        if (updated && mergedById.isNotEmpty()) {
+            publishXmltv(mergedById, mergedIdToNames, now, onBatchReady)
         }
     }
 

@@ -3,6 +3,7 @@ package `is`.live.tv.player
 import `is`.live.tv.data.jio.ChannelCatalogMerger
 import `is`.live.tv.data.jio.FastM3uSourceRepository
 import `is`.live.tv.data.jio.JioApiClient
+import `is`.live.tv.data.jio.JioClock
 import `is`.live.tv.data.jio.PublicIptvRepository
 import `is`.live.tv.data.jio.SamsungTvPlusRepository
 import `is`.live.tv.data.model.Channel
@@ -107,22 +108,25 @@ object StreamResolver {
     /**
      * Lightweight background reachability probe for CNCVerse streams.
      * Prioritizes non-Jio proxy/HLS streams (e.g. sxcce.dpdns.org) because embedded
-     * cdn.jio.com links often return 403 without session cookies.
+     * cdn.jio.com links often return 403 without session cookies. If all cached stream URLs
+     * are expired/failing (e.g. server rotated HMAC token), verifies addon manifest reachability
+     * so "Hide When Unavailable" doesn't falsely hide CNCVerse before auto-refresh runs.
      */
     fun probeCncVerseReachable(cncChannels: List<Channel>, timeoutMs: Int = 6_000): Boolean {
-        val rawStreams = cncChannels.asSequence()
+        val cncSources = cncChannels.asSequence()
             .flatMap { it.sources.asSequence() }
             .filter { sourceTier(it) == "CNCVerse" }
+            .toList()
+        val rawStreams = cncSources.asSequence()
             .flatMap { it.streams.asSequence() }
             .filter { it.url.startsWith("http://", true) || it.url.startsWith("https://", true) }
-            .filterNot { JioApiClient.isStreamTokenExpired(it.url) }
+            .filterNot { isTokenExpiringSoon(it.url, it.cookie, marginSec = 30L) }
             .map { it.url to it.userAgent.ifBlank { JTV_DEFAULT_UA } }
             .distinctBy { it.first }
             .toList()
         val nonJio = rawStreams.filterNot { it.first.contains("cdn.jio.com", ignoreCase = true) }.take(4)
         val jioOnly = rawStreams.filter { it.first.contains("cdn.jio.com", ignoreCase = true) }.take(2)
         val sampleUrls = (nonJio + jioOnly).take(5)
-        if (sampleUrls.isEmpty()) return false
         for ((urlStr, ua) in sampleUrls) {
             var conn: HttpURLConnection? = null
             try {
@@ -134,6 +138,7 @@ object StreamResolver {
                     setRequestProperty("User-Agent", ua)
                 }
                 val code = conn.responseCode
+                JioClock.learn(conn.date)
                 if (code in 200..299) {
                     val snippet = conn.inputStream.use { inp ->
                         val buf = ByteArray(256)
@@ -143,6 +148,38 @@ object StreamResolver {
                     if (snippet.contains("#EXTM3U") || snippet.contains("<MPD") || snippet.isNotBlank()) {
                         return true
                     }
+                }
+            } catch (_: Exception) {
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        val addonBases = cncSources.asSequence()
+            .map { it.addonBase.trim().trimEnd('/') }
+            .filter { it.startsWith("http://", true) || it.startsWith("https://", true) }
+            .distinct()
+            .take(3)
+            .toList()
+        for (base in addonBases) {
+            val manifestUrl = if (base.endsWith("/manifest.json", ignoreCase = true)) base else "$base/manifest.json"
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(manifestUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = timeoutMs
+                    readTimeout = timeoutMs
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "LiveTV/1.0 (AndroidTV)")
+                }
+                val code = conn.responseCode
+                JioClock.learn(conn.date)
+                if (code in 200..299) {
+                    val snippet = conn.inputStream.use { inp ->
+                        val buf = ByteArray(256)
+                        val n = inp.read(buf)
+                        if (n > 0) String(buf, 0, n, Charsets.UTF_8) else ""
+                    }
+                    if (snippet.contains("catalogs", ignoreCase = true)) return true
                 }
             } catch (_: Exception) {
             } finally {
@@ -335,19 +372,89 @@ object StreamResolver {
         return result
     }
 
+    fun isCncCandidate(cand: PlaybackCandidate, channel: Channel? = null): Boolean {
+        if (cand is PlaybackCandidate.JioAuthLazy || cand is PlaybackCandidate.ZeeAuthLazy) return false
+        val tier = channel?.sources?.getOrNull(cand.sourceIndex)?.let { sourceTier(it) }
+        if (tier != null) return tier == "CNCVerse"
+        return cand.provider.equals("JioTvPlus", ignoreCase = true) ||
+            cand.provider.equals("JioHotstar2", ignoreCase = true) ||
+            cand.provider.equals("Bridge", ignoreCase = true) ||
+            cand.url.contains("sxcce.dpdns.org", ignoreCase = true) ||
+            cand.url.contains("/d/live.m3u8", ignoreCase = true)
+    }
+
+    fun isTokenExpiringSoon(
+        urlOrToken: String,
+        cookie: String = "",
+        marginSec: Long = 90L,
+        nowSec: Long = JioClock.nowMs() / 1000L
+    ): Boolean {
+        fun check(s: String): Boolean {
+            if (s.isBlank()) return false
+            val tok = JioApiClient.extractHdneaToken(s).ifBlank {
+                if (s.contains("exp=") && s.contains("~hmac=")) s else ""
+            }
+            if (tok.isBlank()) return false
+            val exp = JioApiClient.extractTokenExpiryEpochSec(tok)
+            return exp > 0L && (nowSec + marginSec) >= exp
+        }
+        return check(urlOrToken) || check(cookie)
+    }
+
+    fun rewriteWithHdneaToken(url: String, cookie: String, freshToken: String): Pair<String, String> {
+        if (freshToken.isBlank()) return url to cookie
+        val newUrl = when {
+            url.contains("__hdnea__=") -> {
+                val before = url.substringBefore("__hdnea__=")
+                val after = url.substringAfter("__hdnea__=")
+                val tail = if (after.contains("&")) "&" + after.substringAfter("&") else ""
+                "${before}__hdnea__=${freshToken}${tail}"
+            }
+            url.contains("jio.com", ignoreCase = true) -> {
+                val sep = if (url.contains("?")) "&" else "?"
+                "${url}${sep}__hdnea__=${freshToken}"
+            }
+            else -> url
+        }
+        val newCookie = when {
+            cookie.contains("__hdnea__=") -> {
+                val before = cookie.substringBefore("__hdnea__=")
+                val after = cookie.substringAfter("__hdnea__=")
+                val tail = if (after.contains(";")) ";" + after.substringAfter(";") else ""
+                "${before}__hdnea__=${freshToken}${tail}"
+            }
+            url.contains("jio.com", ignoreCase = true) ||
+                url.contains("dpdns.org", ignoreCase = true) -> {
+                if (cookie.isBlank()) "__hdnea__=$freshToken" else "${cookie.trimEnd(';')}; __hdnea__=$freshToken"
+            }
+            else -> cookie
+        }
+        return newUrl to newCookie
+    }
+
+    fun applyHdneaTokenToCandidate(cand: PlaybackCandidate, freshToken: String): PlaybackCandidate {
+        if (freshToken.isBlank()) return cand
+        val (u, c) = rewriteWithHdneaToken(cand.url, cand.cookie, freshToken)
+        if (u == cand.url && c == cand.cookie) return cand
+        return when (cand) {
+            is PlaybackCandidate.DirectDashClearKey -> cand.copy(url = u, cookie = c)
+            is PlaybackCandidate.DirectDashWidevine -> cand.copy(url = u, cookie = c)
+            is PlaybackCandidate.DirectHls -> cand.copy(url = u, cookie = c)
+            is PlaybackCandidate.BridgeProxyHls -> cand.copy(url = u, cookie = c)
+            is PlaybackCandidate.JioAuthLazy,
+            is PlaybackCandidate.ZeeAuthLazy -> cand
+        }
+    }
+
     internal fun isCandidateTokenExpired(cand: PlaybackCandidate): Boolean {
         if (cand is PlaybackCandidate.JioAuthLazy || cand is PlaybackCandidate.ZeeAuthLazy) return false
-        if (JioApiClient.isStreamTokenExpired(cand.url)) return true
-        if (cand.cookie.isNotBlank() && JioApiClient.isStreamTokenExpired(cand.cookie)) return true
-        return false
+        return isTokenExpiringSoon(cand.url, cand.cookie, marginSec = 60L)
     }
 
     fun hasAnyExpiredDirectToken(channel: Channel): Boolean =
         channel.sources.any { src ->
-            src.streams.any { sp ->
-                JioApiClient.isStreamTokenExpired(sp.url) ||
-                    (sp.cookie.isNotBlank() && JioApiClient.isStreamTokenExpired(sp.cookie))
-            }
+            sourceTier(src) == "CNCVerse" &&
+                src.streams.any { sp -> isTokenExpiringSoon(sp.url, sp.cookie, marginSec = 120L) }
         }
 
     fun parseBridgeStreamResponse(

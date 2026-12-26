@@ -16,8 +16,8 @@ import `is`.live.tv.data.jio.JioApiClient
  */
 @UnstableApi
 class JioLoadErrorHandlingPolicy(
-    private val tokenRetryLimit: Int = 4
-) : DefaultLoadErrorHandlingPolicy(6) {
+    private val tokenRetryLimit: Int = 2
+) : DefaultLoadErrorHandlingPolicy(4) {
 
     override fun getFallbackSelectionFor(
         fallbackOptions: LoadErrorHandlingPolicy.FallbackOptions,

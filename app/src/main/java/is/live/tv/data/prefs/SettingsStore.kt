@@ -609,8 +609,8 @@ class SettingsStore(context: Context) {
             "JioTV" to "JioTV Account (Official)",
             "ZeeRepo" to "Zee Repository",
             "SamsungTV+" to "Samsung TV+",
-            "XiaomiTV+" to "Xiaomi TV+",
-            "TCLPlus" to "TCL Channel",
+            "XiaomiTV+" to "Xiaomi TV+ (Experimental)",
+            "TCLPlus" to "TCL Channel (Experimental)",
             "PublicIPTV" to "Public IPTV (iptv-org)",
             "Custom" to "Custom Playlists (M3U)",
             "CNCVerse" to "CNCVerse Addon"

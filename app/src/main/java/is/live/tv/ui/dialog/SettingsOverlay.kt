@@ -308,15 +308,15 @@ class SettingsOverlay(
                     ),
                     SimplePillItem(
                         "open_src_xiaomi",
-                        "Xiaomi TV+",
+                        "Xiaomi TV+ (Experimental)",
                         if (settings.xiaomiTvEnabled) "Enabled" else "Disabled",
-                        "Direct Xiaomi TV+ live catalog & EPG API with apsattv.com fallback (no login required)."
+                        "Experimental: direct Xiaomi TV+ live catalog & EPG API with apsattv.com fallback (no login required)."
                     ),
                     SimplePillItem(
                         "open_src_tcl",
-                        "TCL Channel",
+                        "TCL Channel (Experimental)",
                         if (settings.tclTvEnabled) "Enabled" else "Disabled",
-                        "Direct TCL Channel Waterfall live API supplemented by apsattv.com/tclplus.m3u (no login required)."
+                        "Experimental: direct TCL Channel Waterfall live API supplemented by apsattv.com/tclplus.m3u (no login required)."
                     ),
                     SimplePillItem(
                         "open_src_iptvorg",
@@ -519,8 +519,8 @@ class SettingsOverlay(
                 )
             }
             Page.SOURCE_XIAOMI -> {
-                headerTitle.text = "Xiaomi TV+"
-                subtitleView.text = "Direct FAST live catalog and EPG"
+                headerTitle.text = "Xiaomi TV+ (Experimental)"
+                subtitleView.text = "Experimental · Direct FAST catalog and EPG"
                 listOf(
                     SimplePillItem(
                         "toggle_src_xiaomi",
@@ -543,8 +543,8 @@ class SettingsOverlay(
                 )
             }
             Page.SOURCE_TCL -> {
-                headerTitle.text = "TCL Channel"
-                subtitleView.text = "Direct Waterfall API + FAST playlist"
+                headerTitle.text = "TCL Channel (Experimental)"
+                subtitleView.text = "Experimental · Direct Waterfall API + FAST playlist"
                 listOf(
                     SimplePillItem(
                         "toggle_src_tcl",

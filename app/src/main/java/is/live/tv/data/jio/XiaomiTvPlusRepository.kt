@@ -39,6 +39,12 @@ object XiaomiTvPlusRepository {
     private val epgCache = ConcurrentHashMap<String, Pair<Long, List<EpgProgram>>>()
 
     @Volatile
+    private var diskCacheDir: File? = null
+
+    @Volatile
+    private var diskCacheLoaded: Boolean = false
+
+    @Volatile
     private var cachedPlutoToken: Pair<Long, String>? = null
 
     val SUPPORTED_API_REGIONS: Set<String> = setOf("in", "us", "gb", "de", "es", "fr", "it", "ca", "au")
@@ -73,6 +79,8 @@ object XiaomiTvPlusRepository {
         forceNetwork: Boolean = false,
         cacheOnly: Boolean = false
     ): List<Channel> {
+        diskCacheDir = cacheDir
+        ensureDiskEpgLoaded(cacheDir)
         val norm = region.trim().lowercase().ifBlank { "all" }
         val apiRegions = when (norm) {
             "all" -> listOf("in", "us", "gb")
@@ -94,16 +102,24 @@ object XiaomiTvPlusRepository {
         return byCanonOrId.values.toList()
     }
 
+    fun preloadDiskEpg(cacheDir: File) {
+        diskCacheDir = cacheDir
+        ensureDiskEpgLoaded(cacheDir)
+    }
+
     fun getCachedEpg(rawChannelId: String): List<EpgProgram> {
+        diskCacheDir?.let { ensureDiskEpgLoaded(it) }
         val id = rawChannelId.removePrefix(EPG_PREFIX).trim()
         if (id.isEmpty()) return emptyList()
         val entry = epgCache[id] ?: return emptyList()
         return entry.second
     }
 
-    fun clearEpgCache() {
+    fun clearEpgCache(cacheDir: File? = diskCacheDir) {
         epgCache.clear()
         cachedPlutoToken = null
+        diskCacheLoaded = false
+        cacheDir?.let { runCatching { File(it, "xiaomi_epg_cache.json").delete() } }
     }
 
     fun getEpgForChannel(
@@ -157,7 +173,70 @@ object XiaomiTvPlusRepository {
                 out[cid] = progs
             }
         }
+        if (out.isNotEmpty()) {
+            diskCacheDir?.let { saveDiskEpgCache(it, nowMs) }
+        }
         return out
+    }
+
+    @Synchronized
+    private fun ensureDiskEpgLoaded(cacheDir: File) {
+        if (diskCacheLoaded) return
+        diskCacheLoaded = true
+        val file = File(cacheDir, "xiaomi_epg_cache.json")
+        if (!file.exists() || file.length() == 0L) return
+        val nowMs = System.currentTimeMillis()
+        if ((nowMs - file.lastModified()) > EPG_TTL_MS) return
+        try {
+            val root = JSONObject(file.readText(Charsets.UTF_8))
+            val savedAt = root.optLong("savedAt", file.lastModified())
+            if ((nowMs - savedAt) > EPG_TTL_MS) return
+            val mapObj = root.optJSONObject("channels") ?: return
+            val cutoff = nowMs - 3_600_000L
+            val keys = mapObj.keys()
+            while (keys.hasNext()) {
+                val cid = keys.next()
+                val arr = mapObj.optJSONArray(cid) ?: continue
+                val list = ArrayList<EpgProgram>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val title = o.optString("t", "").trim()
+                    val s = o.optLong("s", 0L)
+                    val e = o.optLong("e", 0L)
+                    if (title.isNotEmpty() && s > 0L && e > cutoff && e > s) {
+                        list.add(EpgProgram(title, o.optString("d", ""), s, e))
+                    }
+                }
+                if (list.isNotEmpty()) {
+                    epgCache.putIfAbsent(cid, savedAt to list)
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun saveDiskEpgCache(cacheDir: File, nowMs: Long) {
+        try {
+            val channelsObj = JSONObject()
+            for ((cid, pair) in epgCache) {
+                val arr = JSONArray()
+                for (p in pair.second) {
+                    arr.put(JSONObject().apply {
+                        put("t", p.title)
+                        if (p.description.isNotEmpty()) put("d", p.description)
+                        put("s", p.startMs)
+                        put("e", p.stopMs)
+                    })
+                }
+                if (arr.length() > 0) channelsObj.put(cid, arr)
+            }
+            val root = JSONObject().apply {
+                put("savedAt", nowMs)
+                put("channels", channelsObj)
+            }
+            ZeeRepository.writeFileAtomically(File(cacheDir, "xiaomi_epg_cache.json"), root.toString())
+        } catch (_: Exception) {
+        }
     }
 
     /** Fetches and caches Xiaomi's public Pluto TV bearer token from GET /mitv/pluto/token. */

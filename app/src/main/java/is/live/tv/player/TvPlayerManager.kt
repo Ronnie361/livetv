@@ -46,11 +46,14 @@ import `is`.live.tv.data.jio.ZeeRepository
 import `is`.live.tv.data.model.BufferPreset
 import `is`.live.tv.data.model.Channel
 import `is`.live.tv.data.model.StreamPreference
+import `is`.live.tv.data.model.StreamSource
 import `is`.live.tv.data.prefs.SettingsStore
+import `is`.live.tv.data.repo.CatalogRepository
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicReference
@@ -116,6 +119,8 @@ class TvPlayerManager(
     private var lastFailureReason: String? = null
     private var appliedAudioOverrideForCurrentSource: Boolean = false
     private var autoRetryCount: Int = 0
+    private var cncTokenRetriedThisTune: Boolean = false
+    private val lastLiveCncFetchByBase = ConcurrentHashMap<String, Long>()
     private val loadErrorPolicy = JioLoadErrorHandlingPolicy()
     private val clearStaleCuesRunnable = Runnable {
         listener.onCueLinesChanged(emptyList())
@@ -278,9 +283,10 @@ class TvPlayerManager(
                     "CncCatchup",
                     "httpError code=${cause.responseCode} catchup=${activeCatchup != null} host=${failUri.host} path=${failUri.path}"
                 )
-                // If JioTV returned 403 mid-play, invalidate prefetched URL and force token refresh.
-                // When another fallback candidate (e.g. live ZeeRepo) is available and this isn't an
-                // active replay/playing stream, fall through fast instead of stalling on 2x retries.
+                // If JioTV or CNCVerse returned 403 mid-play, invalidate cached tokens and refresh live.
+                // When JioTV has a fallback candidate and this isn't replay/mid-play, fall through fast;
+                // for CNCVerse, attempt a single live catalog token refresh before failing over so
+                // server-side HMAC rotation heals automatically instead of dying across all candidates.
                 if (cause.responseCode == 403) {
                     activeJioChannelIdForRefresh?.let { JioApiClient.invalidatePrefetch(it) }
                     val hasFallbackCand = activeCatchup == null && (candidateIndex + 1 < candidates.size)
@@ -291,6 +297,29 @@ class TvPlayerManager(
                             autoRetryCount++
                             refreshAndRestartCurrentJio(gen)
                             return
+                        }
+                    } else if (activeCatchup == null && !cncTokenRetriedThisTune) {
+                        val failedCand = activeCandidate
+                        val ch = activeChannel
+                        if (failedCand != null && ch != null && StreamResolver.isCncCandidate(failedCand, ch)) {
+                            val addonBase = ch.sources.getOrNull(failedCand.sourceIndex)?.addonBase
+                                ?: ch.sources.firstOrNull {
+                                    StreamResolver.sourceTier(it) == "CNCVerse" && it.addonBase.isNotBlank()
+                                }?.addonBase
+                                ?: ""
+                            val gen = currentActiveGeneration()
+                            if (gen >= 0 && addonBase.isNotBlank()) {
+                                mainHandler.post {
+                                    if (!session.isActiveGeneration(gen)) return@post
+                                    refreshCncTokensAndReplayAsync(
+                                        gen = gen,
+                                        failedOrExpiredCand = failedCand,
+                                        addonBase = addonBase,
+                                        reason = "Refreshing CNCVerse token..."
+                                    )
+                                }
+                                return
+                            }
                         }
                     }
                 }
@@ -440,6 +469,7 @@ class TvPlayerManager(
         lastHttpErrorCode = 0
         lastFailureReason = null
         appliedAudioOverrideForCurrentSource = false
+        cncTokenRetriedThisTune = false
         activeCatchup = null
         activeJioChannelIdForRefresh = null
         latestHdneaToken.set("")
@@ -772,7 +802,33 @@ class TvPlayerManager(
         if (!session.isActiveGeneration(gen)) return
         candidateIndex++
         if (candidateIndex < candidates.size) {
-            val cand = candidates[candidateIndex]
+            var cand = candidates[candidateIndex]
+            val ch = activeChannel
+            if (StreamResolver.isCncCandidate(cand, ch)) {
+                val addonBase = ch?.sources?.getOrNull(cand.sourceIndex)?.addonBase.orEmpty()
+                if (addonBase.isNotBlank()) {
+                    val freshWildcard = CatalogRepository.getLatestCncToken(addonBase)
+                    if (freshWildcard.isNotBlank()) {
+                        val candExp = JioApiClient.extractTokenExpiryEpochSec(
+                            JioApiClient.extractHdneaToken(cand.cookie.ifBlank { cand.url })
+                        )
+                        val freshExp = JioApiClient.extractTokenExpiryEpochSec(freshWildcard)
+                        if (StreamResolver.isCandidateTokenExpired(cand) || freshExp >= candExp) {
+                            cand = StreamResolver.applyHdneaTokenToCandidate(cand, freshWildcard)
+                            candidates[candidateIndex] = cand
+                        }
+                    }
+                    if (StreamResolver.isCandidateTokenExpired(cand) && !cncTokenRetriedThisTune) {
+                        refreshCncTokensAndReplayAsync(
+                            gen = gen,
+                            failedOrExpiredCand = cand,
+                            addonBase = addonBase,
+                            reason = "Refreshing CNCVerse token..."
+                        )
+                        return
+                    }
+                }
+            }
             when (cand) {
                 is PlaybackCandidate.JioAuthLazy -> resolveJioLazyCandidateAsync(gen, cand)
                 is PlaybackCandidate.ZeeAuthLazy -> resolveZeeLazyCandidateAsync(gen, cand)
@@ -796,6 +852,120 @@ class TvPlayerManager(
             }
         } else {
             tryBridgeFallbackAsync(gen)
+        }
+    }
+
+    private fun refreshCncTokensAndReplayAsync(
+        gen: Long,
+        failedOrExpiredCand: PlaybackCandidate,
+        addonBase: String,
+        reason: String
+    ) {
+        val ch = activeChannel ?: run {
+            tryNextCandidateOrFallback(gen)
+            return
+        }
+        cncTokenRetriedThisTune = true
+        val now = System.currentTimeMillis()
+        val existingFresh = CatalogRepository.getLatestCncToken(addonBase)
+        val candTok = JioApiClient.extractHdneaToken(failedOrExpiredCand.cookie.ifBlank { failedOrExpiredCand.url })
+        val lastFetch = lastLiveCncFetchByBase[addonBase] ?: 0L
+        if (existingFresh.isNotBlank() && existingFresh != candTok && (now - lastFetch) < 45_000L) {
+            val healed = StreamResolver.applyHdneaTokenToCandidate(failedOrExpiredCand, existingFresh)
+            if (!StreamResolver.isCandidateTokenExpired(healed)) {
+                prepareCandidate(healed)
+                return
+            }
+        }
+        if ((now - lastFetch) < 20_000L) {
+            tryNextCandidateOrFallback(gen)
+            return
+        }
+        lastLiveCncFetchByBase[addonBase] = now
+        listener.onPlaybackStateChanged(isBuffering = true, isPlaying = false)
+        listener.onSourceInfoChanged(reason)
+        currentFallbackFuture = ioExecutor.submit {
+            val fresh = try {
+                CatalogRepository.fetchFreshCncChannel(
+                    addonBase = addonBase,
+                    targetName = ch.name,
+                    targetNormalizedName = ch.normalizedName,
+                    preferredProvider = failedOrExpiredCand.provider
+                )
+            } catch (_: Exception) {
+                null
+            }
+            mainHandler.post {
+                if (!session.isActiveGeneration(gen)) return@post
+                if (fresh == null || (fresh.specs.isEmpty() && fresh.wildcardToken.isBlank())) {
+                    tryNextCandidateOrFallback(gen)
+                    return@post
+                }
+                listener.onNeedsCatalogRefresh()
+
+                val freshSrcIdx = failedOrExpiredCand.sourceIndex
+                val pref = settingsStore?.streamPreference ?: StreamPreference.DASH_FIRST
+                val freshCandidates = if (fresh.specs.isNotEmpty()) {
+                    val tempChannel = ch.copy(
+                        sources = listOf(
+                            StreamSource(
+                                addonBase = fresh.addonBase,
+                                rawCncId = fresh.rawCncId,
+                                provider = fresh.provider.ifBlank { failedOrExpiredCand.provider },
+                                streams = fresh.specs
+                            )
+                        )
+                    )
+                    StreamResolver.buildDirectCandidates(
+                        channel = tempChannel,
+                        preferredProvider = failedOrExpiredCand.provider,
+                        streamPreference = pref
+                    ).map { c ->
+                        val withIdx = when (c) {
+                            is PlaybackCandidate.DirectDashClearKey -> c.copy(sourceIndex = freshSrcIdx)
+                            is PlaybackCandidate.DirectDashWidevine -> c.copy(sourceIndex = freshSrcIdx)
+                            is PlaybackCandidate.DirectHls -> c.copy(sourceIndex = freshSrcIdx)
+                            is PlaybackCandidate.BridgeProxyHls -> c.copy(sourceIndex = freshSrcIdx)
+                            is PlaybackCandidate.JioAuthLazy,
+                            is PlaybackCandidate.ZeeAuthLazy -> c
+                        }
+                        if (fresh.wildcardToken.isNotBlank()) {
+                            StreamResolver.applyHdneaTokenToCandidate(withIdx, fresh.wildcardToken)
+                        } else {
+                            withIdx
+                        }
+                    }
+                } else {
+                    emptyList()
+                }
+
+                if (fresh.wildcardToken.isNotBlank()) {
+                    for (i in (candidateIndex + 1).coerceAtLeast(0) until candidates.size) {
+                        val c = candidates[i]
+                        if (StreamResolver.isCncCandidate(c, ch)) {
+                            candidates[i] = StreamResolver.applyHdneaTokenToCandidate(c, fresh.wildcardToken)
+                        }
+                    }
+                }
+
+                if (freshCandidates.isNotEmpty()) {
+                    val startAt = candidateIndex.coerceIn(0, candidates.size)
+                    for (i in candidates.size - 1 downTo startAt) {
+                        if (candidates[i].sourceIndex == freshSrcIdx) {
+                            candidates.removeAt(i)
+                        }
+                    }
+                    val insertPos = startAt.coerceIn(0, candidates.size)
+                    candidates.addAll(insertPos, freshCandidates)
+                    candidateIndex = insertPos - 1
+                    tryNextCandidateOrFallback(gen)
+                } else if (fresh.wildcardToken.isNotBlank()) {
+                    val healed = StreamResolver.applyHdneaTokenToCandidate(failedOrExpiredCand, fresh.wildcardToken)
+                    prepareCandidate(healed)
+                } else {
+                    tryNextCandidateOrFallback(gen)
+                }
+            }
         }
     }
 
@@ -993,9 +1163,17 @@ class TvPlayerManager(
                     activeHttpConn.set(conn)
                     if (conn.responseCode in 200..299 && session.isActiveGeneration(gen)) {
                         val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                        bridgeCandidates.addAll(
-                            StreamResolver.parseBridgeStreamResponse(body, sourceIdx, source.provider)
-                        )
+                        val parsed = StreamResolver.parseBridgeStreamResponse(body, sourceIdx, source.provider)
+                        val liveCncTok = if (source.addonBase.isNotBlank()) {
+                            CatalogRepository.getLatestCncToken(source.addonBase)
+                        } else ""
+                        if (liveCncTok.isNotBlank()) {
+                            bridgeCandidates.addAll(
+                                parsed.map { StreamResolver.applyHdneaTokenToCandidate(it, liveCncTok) }
+                            )
+                        } else {
+                            bridgeCandidates.addAll(parsed)
+                        }
                     }
                 } catch (_: Exception) {
                 } finally {
@@ -1025,11 +1203,25 @@ class TvPlayerManager(
         activeCandidate = cand
         appliedAudioOverrideForCurrentSource = false
         val isJioStream = activeJioChannelIdForRefresh != null && cand.url.contains("jio.com", ignoreCase = true)
+        val cncAddonBase = if (StreamResolver.isCncCandidate(cand, activeChannel)) {
+            activeChannel?.sources?.getOrNull(cand.sourceIndex)?.addonBase?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
         if (isJioStream) {
             val tok = JioApiClient.extractHdneaToken(cand.url)
             if (tok.isNotBlank()) latestHdneaToken.set(tok)
+        } else if (cncAddonBase != null) {
+            val seedTok = cand.cookie.ifBlank { cand.url }
+            if (seedTok.contains("__hdnea__=")) {
+                CatalogRepository.updateLatestCncToken(cncAddonBase, seedTok, forceUpdate = false)
+            }
         }
-        val dataSourceFactory = buildHttpDataSourceFactory(cand, rewriteJioToken = isJioStream)
+        val dataSourceFactory = buildHttpDataSourceFactory(
+            cand = cand,
+            rewriteJioToken = isJioStream,
+            cncAddonBase = cncAddonBase
+        )
         val formatTag = when (cand) {
             is PlaybackCandidate.DirectDashClearKey -> "DASH"
             is PlaybackCandidate.DirectDashWidevine -> "DASH WV"
@@ -1123,11 +1315,17 @@ class TvPlayerManager(
 
     private fun buildHttpDataSourceFactory(
         cand: PlaybackCandidate,
-        rewriteJioToken: Boolean
+        rewriteJioToken: Boolean,
+        cncAddonBase: String? = null
     ): androidx.media3.datasource.DataSource.Factory {
-        val headers = LinkedHashMap<String, String>(cand.headers)
-        if (cand.cookie.isNotBlank()) {
-            headers["Cookie"] = cand.cookie
+        val headers = LinkedHashMap<String, String>()
+        for ((k, v) in cand.headers) {
+            if (!k.equals("Cookie", ignoreCase = true)) headers[k] = v
+        }
+        val candHeaderCookie = cand.headers.entries.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value.orEmpty()
+        val effectiveCandCookie = cand.cookie.ifBlank { candHeaderCookie }
+        if (effectiveCandCookie.isNotBlank()) {
+            headers["Cookie"] = effectiveCandCookie
         }
         val baseFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(cand.userAgent.ifBlank { "LiveTV/1.0 (AndroidTV)" })
@@ -1137,27 +1335,36 @@ class TvPlayerManager(
             .apply {
                 if (headers.isNotEmpty()) setDefaultRequestProperties(headers)
             }
-        if (!rewriteJioToken) return baseFactory
+        if (!rewriteJioToken && cncAddonBase == null) return baseFactory
 
         // Dynamically rewrite __hdnea__ query param AND Cookie header on every outgoing
-        // Jio CDN request so refreshed tokens apply immediately with zero stream interruption.
+        // Jio/CNCVerse CDN request so refreshed tokens apply immediately with zero stream interruption.
         return ResolvingDataSource.Factory(baseFactory) { spec: DataSpec ->
-            val freshToken = latestHdneaToken.get()
+            val freshToken = if (rewriteJioToken) {
+                latestHdneaToken.get()
+            } else {
+                CatalogRepository.getLatestCncToken(cncAddonBase.orEmpty())
+            }
             if (freshToken.isBlank()) return@Factory spec
             val urlStr = spec.uri.toString()
-            val updatedUri = if (urlStr.contains("jio.com", ignoreCase = true)) {
-                if (urlStr.contains("__hdnea__=")) {
-                    val before = urlStr.substringBefore("__hdnea__=")
-                    val after = urlStr.substringAfter("__hdnea__=")
-                    val tail = if (after.contains("&")) "&" + after.substringAfter("&") else ""
-                    Uri.parse("${before}__hdnea__=${freshToken}${tail}")
-                } else {
-                    val sep = if (urlStr.contains("?")) "&" else "?"
-                    Uri.parse("${urlStr}${sep}__hdnea__=${freshToken}")
-                }
-            } else spec.uri
+            val shouldApplyCookie = rewriteJioToken ||
+                urlStr.contains("jio.com", ignoreCase = true) ||
+                urlStr.contains("dpdns.org", ignoreCase = true)
+            if (!shouldApplyCookie && !urlStr.contains("__hdnea__=")) return@Factory spec
+            val specCookie = spec.httpRequestHeaders.entries
+                .firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value
+                ?: effectiveCandCookie
+            val (rewrittenUrl, rewrittenCookie) = StreamResolver.rewriteWithHdneaToken(
+                url = urlStr,
+                cookie = specCookie,
+                freshToken = freshToken
+            )
+            val updatedUri = if (rewrittenUrl != urlStr) Uri.parse(rewrittenUrl) else spec.uri
             val nextHeaders = HashMap<String, String>(spec.httpRequestHeaders)
-            nextHeaders["Cookie"] = "__hdnea__=$freshToken"
+            nextHeaders.keys.removeAll { it.equals("Cookie", ignoreCase = true) }
+            if (rewrittenCookie.isNotBlank()) {
+                nextHeaders["Cookie"] = rewrittenCookie
+            }
             spec.buildUpon().setUri(updatedUri).setHttpRequestHeaders(nextHeaders).build()
         }
     }

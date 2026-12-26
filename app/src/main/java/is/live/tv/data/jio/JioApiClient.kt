@@ -167,7 +167,11 @@ object JioApiClient {
     fun extractHdneaToken(url: String): String {
         val marker = "__hdnea__="
         val i = url.indexOf(marker)
-        return if (i >= 0) url.substring(i + marker.length).substringBefore("&") else ""
+        if (i < 0) return ""
+        return url.substring(i + marker.length)
+            .substringBefore("&")
+            .substringBefore(";")
+            .trim()
     }
 
     fun extractTokenExpiryEpochSec(token: String): Long =

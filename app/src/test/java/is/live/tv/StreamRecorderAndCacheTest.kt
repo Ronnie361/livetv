@@ -2,20 +2,33 @@ package `is`.live.tv
 
 import `is`.live.tv.data.jio.ChannelCatalogMerger
 import `is`.live.tv.data.jio.CustomPlaylistRepository
+import `is`.live.tv.data.jio.JioApiClient
 import `is`.live.tv.data.jio.JioChannel
 import `is`.live.tv.data.jio.PublicIptvRepository
 import `is`.live.tv.data.jio.SamsungTvPlusRepository
 import `is`.live.tv.data.jio.TclChannelRepository
 import `is`.live.tv.data.jio.XiaomiTvPlusRepository
+import `is`.live.tv.data.lang.LanguageClassifier
 import `is`.live.tv.data.model.Channel
 import `is`.live.tv.data.model.PlaylistConfig
 import `is`.live.tv.data.model.RawStreamSpec
 import `is`.live.tv.data.model.StreamSource
+import `is`.live.tv.data.prefs.SettingsStore
+import `is`.live.tv.data.repo.CatalogRepository
+import `is`.live.tv.data.repo.HttpStreamFetcher
+import `is`.live.tv.player.PlaybackCandidate
 import `is`.live.tv.player.StreamRecorder
+import `is`.live.tv.player.StreamResolver
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.InputStream
+import java.util.Base64
 import kotlin.io.path.createTempDirectory
 
 class StreamRecorderAndCacheTest {
@@ -141,5 +154,182 @@ class StreamRecorderAndCacheTest {
         )
         val cn = merged.firstOrNull { it.name == "Cartoon Network" }
         assertEquals(667, cn?.number)
+    }
+
+    @Test
+    fun mergedSnapshotRoundTripsAllFieldsAndRejectsMismatchedFingerprint() {
+        val dir = createTempDirectory("merged_snapshot_test").toFile()
+        try {
+            val repo = CatalogRepository(File(dir, "catalog_cache.json"), LanguageClassifier("{}"))
+            val snapFile = File(dir, "merged_fast_cache_v1.json")
+            val channel = Channel(
+                number = 115,
+                name = "SET HD",
+                normalizedName = "sethd",
+                category = "Entertainment",
+                languages = listOf("Hindi"),
+                isHd = true,
+                poster = "https://img.invalid/set.png",
+                sources = listOf(
+                    StreamSource(
+                        addonBase = "https://cncverse.dpdns.org/u/test",
+                        rawCncId = "cnc:JioTvPlus::e30",
+                        provider = "JioTvPlus",
+                        streams = listOf(
+                            RawStreamSpec(
+                                url = "https://sxcce.dpdns.org/jpf/m/SET_HD.m3u8",
+                                title = "SET HD",
+                                poster = "",
+                                nation = "Entertainment",
+                                licenseUrl = "",
+                                userAgent = "UA",
+                                cookie = "__hdnea__=st=100~exp=9999999999~acl=/*~hmac=deadbeef",
+                                headers = mapOf("Origin" to "https://example.invalid")
+                            )
+                        ),
+                        jioChannelId = "414",
+                        languageTag = "Hindi",
+                        isCatchup = true
+                    )
+                ),
+                jioChannelId = "414",
+                businessType = "free",
+                isCatchup = true,
+                isCustomPlaylist = false
+            )
+
+            repo.saveMergedSnapshot(snapFile, "fp-v6-abc", listOf(channel))
+            assertNull(repo.loadMergedSnapshot(snapFile, "fp-v6-other"))
+
+            val loaded = repo.loadMergedSnapshot(snapFile, "fp-v6-abc")
+            assertNotNull(loaded)
+            assertEquals(1, loaded!!.size)
+            val rest = loaded.first()
+            assertEquals(115, rest.number)
+            assertEquals("414", rest.jioChannelId)
+            assertEquals("free", rest.businessType)
+            assertTrue(rest.isCatchup)
+            assertEquals("Hindi", rest.sources.first().languageTag)
+            assertTrue(rest.sources.first().isCatchup)
+            assertEquals("__hdnea__=st=100~exp=9999999999~acl=/*~hmac=deadbeef", rest.sources.first().streams.first().cookie)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun streamResolverRewritesHdneaTokenAndDetectsMarginExpiry() {
+        val oldTok = "st=1000~exp=2000~acl=/*~hmac=oldsig"
+        val newTok = "st=3000~exp=9999999999~acl=/*~hmac=newsig"
+
+        assertEquals(oldTok, JioApiClient.extractHdneaToken("__hdnea__=$oldTok; Path=/; HttpOnly"))
+        assertTrue(StreamResolver.isTokenExpiringSoon("https://cdn.jio.com/a.ts?__hdnea__=$oldTok", marginSec = 90L, nowSec = 1950L))
+        assertFalse(StreamResolver.isTokenExpiringSoon("https://cdn.jio.com/a.ts?__hdnea__=$newTok", marginSec = 90L, nowSec = 1950L))
+
+        val cand = PlaybackCandidate.DirectHls(
+            url = "https://sxcce.dpdns.org/jpf/m/SET_HD.m3u8",
+            userAgent = "UA",
+            cookie = "__hdnea__=$oldTok",
+            headers = emptyMap(),
+            sourceIndex = 0,
+            provider = "JioTvPlus"
+        )
+        val healed = StreamResolver.applyHdneaTokenToCandidate(cand, newTok)
+        assertEquals("https://sxcce.dpdns.org/jpf/m/SET_HD.m3u8", healed.url)
+        assertEquals("__hdnea__=$newTok", healed.cookie)
+
+        val jioCand = PlaybackCandidate.DirectDashClearKey(
+            url = "https://jiotvmblive.cdn.jio.com/bpk-tv/Set_HD.mpd?__hdnea__=$oldTok&foo=bar",
+            licenseUrl = "",
+            userAgent = "UA",
+            cookie = "__hdnea__=$oldTok",
+            headers = emptyMap(),
+            sourceIndex = 0,
+            provider = "JioTvPlus"
+        )
+        val healedJio = StreamResolver.applyHdneaTokenToCandidate(jioCand, newTok)
+        assertEquals("https://jiotvmblive.cdn.jio.com/bpk-tv/Set_HD.mpd?__hdnea__=$newTok&foo=bar", healedJio.url)
+        assertEquals("__hdnea__=$newTok", healedJio.cookie)
+    }
+
+    @Test
+    fun catalogRepositoryFetchFreshCncChannelUpdatesTokenAndStreams() {
+        val base = "https://cnc-mock.invalid/u/test"
+        val freshExp = (System.currentTimeMillis() / 1000L) + 7200L
+        val freshTok = "st=100~exp=$freshExp~acl=/*~hmac=fresh123"
+        val innerJson = """
+            [
+              {
+                "url": "https://sxcce.dpdns.org/jpf/m/SET_HD.m3u8",
+                "title": "SET HD",
+                "userAgent": "UA",
+                "cookie": "__hdnea__=$freshTok"
+              }
+            ]
+        """.trimIndent()
+        val rawCncId = "cnc:" + Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("JioTvPlus::$innerJson".toByteArray(Charsets.UTF_8))
+
+        val manifestJson = """{"catalogs":[{"type":"tv","id":"cnc_JioTvPlus_tv"}]}"""
+        val catalogJson = """{"metas":[{"id":"$rawCncId","name":"SET HD"}]}"""
+
+        val fetcher = object : HttpStreamFetcher {
+            override fun openStream(url: String): InputStream {
+                val payload = when (url) {
+                    "$base/manifest.json" -> manifestJson
+                    "$base/catalog/tv/cnc_JioTvPlus_tv.json" -> catalogJson
+                    else -> throw IllegalArgumentException("Unexpected URL: $url")
+                }
+                return ByteArrayInputStream(payload.toByteArray(Charsets.UTF_8))
+            }
+        }
+
+        try {
+            CatalogRepository.clearLatestCncTokens()
+            val fresh = CatalogRepository.fetchFreshCncChannel(
+                addonBase = base,
+                targetName = "SET HD",
+                targetNormalizedName = "sethd",
+                preferredProvider = "JioTvPlus",
+                fetcher = fetcher
+            )
+            assertNotNull(fresh)
+            assertEquals(freshTok, fresh!!.wildcardToken)
+            assertEquals(freshTok, CatalogRepository.getLatestCncToken(base))
+            assertEquals(1, fresh.specs.size)
+            assertEquals("https://sxcce.dpdns.org/jpf/m/SET_HD.m3u8", fresh.specs.first().url)
+        } finally {
+            CatalogRepository.clearLatestCncTokens()
+        }
+    }
+
+    @Test
+    fun xiaomiAndTclExperimentalLabelsArePresentInSourceOrder() {
+        assertTrue(SettingsStore.SOURCE_ORDER_LABELS["XiaomiTV+"]?.contains("Experimental") == true)
+        assertTrue(SettingsStore.SOURCE_ORDER_LABELS["TCLPlus"]?.contains("Experimental") == true)
+    }
+
+    @Test
+    fun xiaomiDiskEpgCachePersistsAndClearsCleanly() {
+        val dir = createTempDirectory("xiaomi_epg_disk").toFile()
+        try {
+            XiaomiTvPlusRepository.clearEpgCache(dir)
+            val nowMs = System.currentTimeMillis()
+            val cacheFile = File(dir, "xiaomi_epg_cache.json")
+            cacheFile.writeText(
+                """{"savedAt":$nowMs,"channels":{"65855":[{"t":"Morning News","d":"Live","s":${nowMs - 60_000},"e":${nowMs + 600_000}}]}}"""
+            )
+            XiaomiTvPlusRepository.preloadDiskEpg(dir)
+            val programs = XiaomiTvPlusRepository.getCachedEpg("xia:65855")
+            assertEquals(1, programs.size)
+            assertEquals("Morning News", programs.first().title)
+
+            XiaomiTvPlusRepository.clearEpgCache(dir)
+            assertTrue(XiaomiTvPlusRepository.getCachedEpg("xia:65855").isEmpty())
+            assertFalse(cacheFile.exists())
+        } finally {
+            XiaomiTvPlusRepository.clearEpgCache(dir)
+            dir.deleteRecursively()
+        }
     }
 }

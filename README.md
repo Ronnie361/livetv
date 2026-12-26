@@ -27,8 +27,8 @@ All sources are optional and toggleable from **Settings → Content Sources**. C
 - **JioTV Account** — OTP sign-in, official live streams, EPG, catch-up replay, and optional hiding of channels outside your plan.
 - **Zee Repository** — Community Zee and Sony playlists with automatic token freshness selection.
 - **Samsung TV+** — Free ad-supported channels and inline EPG across available regions via `i.mjh.nz`, with cached redirect lookups and neighbour prefetching.
-- **Xiaomi TV+** — Direct Xiaomi TV+ catalog, live `/mitv/epg/channels` guide, and Pluto bearer token support, with `apsattv.com/xiaomi.m3u` as a fallback.
-- **TCL Channel** — Direct TCL Channel Waterfall API supplemented by `apsattv.com/tclplus.m3u`. Uses XMLTV feeds (Plex, `epgshare01`, and existing Indian XMLTV guides) for EPG matching.
+- **Xiaomi TV+ *(Experimental)*** — Direct Xiaomi TV+ catalog, live `/mitv/epg/channels` guide, and Pluto bearer token support, with `apsattv.com/xiaomi.m3u` as a fallback.
+- **TCL Channel *(Experimental)*** — Direct TCL Channel Waterfall API supplemented by `apsattv.com/tclplus.m3u`. Uses XMLTV feeds (Plex, `epgshare01`, and existing Indian XMLTV guides) for EPG matching.
 - **Public IPTV (`iptv-org`)** — Country-specific and global free-to-air playlists.
 - **Custom Playlists (M3U / M3U8)** — Up to 10 playlists with ClearKey, Widevine, and custom HTTP header support.
 - **CNCVerse Addon** — Optional Stremio-compatible `manifest.json` addon source. Includes **Hide When Unavailable**, which checks reachability in the background and hides only CNCVerse-only channels when offline (channels available on JioTV, FAST sources, or other providers stay visible).
