@@ -51,7 +51,8 @@ All sources are optional and toggleable from **Settings → Content Sources**. C
 - **Channel Info (`i`)** — Bounded, D-pad-scrollable view showing metadata, active stream details, and all configured sources, with pinned `Copy URL`, `Copy All`, and `Close` buttons.
 
 ### TV & Phone UX
-- **TV:** Fullscreen playback, translucent TV Guide, horizontal timeline EPG, customizable banner buttons and order, numeric keypad, and Android TV launcher integration (Favourites and Watch Next deep links via `livetv://channel/...`).
+- **TV:** Fullscreen playback, translucent TV Guide, horizontal timeline EPG, customizable banner buttons and order (`Captions` and `Record` hidden by default and toggleable in Settings), numeric keypad, and Android TV launcher integration (Favourites and Watch Next deep links via `livetv://channel/...`).
+- **STB / JioSTB Color Keys:** Dedicated hardware remote shortcuts during playback — **Red** (Audio Language), **Green** (Video Quality), **Yellow** / **Guide** (TV Guide / EPG Channel List), **Blue** (Switch Source), plus **Info (`i`)** for Channel Info.
 - **Phone:** Portrait split browser, fullscreen landscape mode, Picture-in-Picture (Android 8.0+), and swipe gestures for brightness and volume.
 
 ---

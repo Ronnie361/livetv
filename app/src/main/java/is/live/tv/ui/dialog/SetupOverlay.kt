@@ -518,10 +518,6 @@ class SetupOverlay(
     }
 
     companion object {
-        private val ALL_LANGUAGES = listOf(
-            "Hindi", "English", "Tamil", "Telugu", "Malayalam", "Kannada",
-            "Bengali", "Marathi", "Gujarati", "Punjabi", "Odia",
-            "Bhojpuri", "Assamese", "Urdu", "Japanese", "Korean", "Others"
-        )
+        private val ALL_LANGUAGES = SettingsStore.ALL_LANGUAGES
     }
 }

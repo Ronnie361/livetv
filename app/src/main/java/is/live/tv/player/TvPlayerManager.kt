@@ -104,12 +104,14 @@ class TvPlayerManager(
     private var activeChannel: Channel? = null
     private var activePreferredProvider: String? = null
     private var activePreferredLangName: String? = null
+    private var activePreferredLangOrder: List<String> = emptyList()
     private var activeCandidate: PlaybackCandidate? = null
     private var activeCatchup: CatchupRequest? = null
     private var activeJioChannelIdForRefresh: String? = null
     private var candidates: MutableList<PlaybackCandidate> = mutableListOf()
     private var candidateIndex = -1
     private var preferredLangCode: String? = null
+    private var preferredLangCodes: List<String> = emptyList()
     private var activeMaxHeight: Int = 0
     private var activeExactHeight: Int = 0
     private var isStoppedForBackground = false
@@ -255,9 +257,13 @@ class TvPlayerManager(
                     applyTrackConstraints(clearAudioOverride = false, clearVideoOverride = false)
                 }
             }
-            if (!appliedAudioOverrideForCurrentSource && !activePreferredLangName.isNullOrBlank()) {
-                if (applyPreferredAudioByNameOrCode(tracks, activePreferredLangName!!)) {
-                    appliedAudioOverrideForCurrentSource = true
+            if (!appliedAudioOverrideForCurrentSource) {
+                val order = buildEffectiveAudioLanguageOrder(activePreferredLangName, activePreferredLangOrder)
+                for (lang in order) {
+                    if (applyPreferredAudioByNameOrCode(tracks, lang)) {
+                        appliedAudioOverrideForCurrentSource = true
+                        break
+                    }
                 }
             }
             listener.onTracksUpdated()
@@ -433,21 +439,39 @@ class TvPlayerManager(
         channel: Channel,
         preferredProvider: String?,
         preferredLanguageName: String?,
-        defaultMaxHeight: Int
+        defaultMaxHeight: Int,
+        preferredLanguageOrder: List<String> = emptyList()
     ) {
         autoRetryCount = 0
-        startTuneInternal(channel, preferredProvider, preferredLanguageName, defaultMaxHeight, isAutoRetry = false, explicitSourceIndex = -1)
+        startTuneInternal(
+            channel,
+            preferredProvider,
+            preferredLanguageName,
+            defaultMaxHeight,
+            isAutoRetry = false,
+            explicitSourceIndex = -1,
+            preferredLanguageOrder = preferredLanguageOrder
+        )
     }
 
     fun playChannelFromSource(
         channel: Channel,
         sourceIndex: Int,
         preferredLanguageName: String?,
-        defaultMaxHeight: Int
+        defaultMaxHeight: Int,
+        preferredLanguageOrder: List<String> = emptyList()
     ) {
         autoRetryCount = 0
         val provider = channel.sources.getOrNull(sourceIndex)?.provider
-        startTuneInternal(channel, provider, preferredLanguageName, defaultMaxHeight, isAutoRetry = false, explicitSourceIndex = sourceIndex)
+        startTuneInternal(
+            channel,
+            provider,
+            preferredLanguageName,
+            defaultMaxHeight,
+            isAutoRetry = false,
+            explicitSourceIndex = sourceIndex,
+            preferredLanguageOrder = preferredLanguageOrder
+        )
     }
 
     private fun startTuneInternal(
@@ -456,7 +480,8 @@ class TvPlayerManager(
         preferredLanguageName: String?,
         defaultMaxHeight: Int,
         isAutoRetry: Boolean,
-        explicitSourceIndex: Int = -1
+        explicitSourceIndex: Int = -1,
+        preferredLanguageOrder: List<String> = activePreferredLangOrder
     ) {
         cancelInFlightFallback()
         cancelTokenRefresh()
@@ -477,15 +502,24 @@ class TvPlayerManager(
         listener.onCatchupStateChanged(null)
         listener.onCueLinesChanged(emptyList())
 
+        val effectiveLangOrder = buildEffectiveAudioLanguageOrder(preferredLanguageName, preferredLanguageOrder)
         val cncEnabled = (settingsStore?.cncVerseEnabled ?: true) && isCncAvailable() && !channel.isCustomPlaylist
         val order = settingsStore?.sourceOrder ?: SettingsStore.DEFAULT_SOURCE_ORDER
-        val gen = session.startNewTune(channel, preferredProvider, cncEnabled = cncEnabled, sourceOrder = order)
+        val gen = session.startNewTune(
+            channel,
+            preferredProvider,
+            cncEnabled = cncEnabled,
+            sourceOrder = order,
+            preferredLanguageOrder = effectiveLangOrder
+        )
         lastGen = gen
         activeChannel = channel
         activePreferredProvider = preferredProvider
         activePreferredLangName = preferredLanguageName
+        activePreferredLangOrder = preferredLanguageOrder
         activeCandidate = null
         preferredLangCode = mapLanguageToIso(preferredLanguageName)
+        preferredLangCodes = effectiveLangOrder.mapNotNull { mapLanguageToIso(it) }.distinct()
         activeMaxHeight = defaultMaxHeight
         activeExactHeight = defaultMaxHeight
 
@@ -508,7 +542,8 @@ class TvPlayerManager(
             streamPreference = settingsStore?.streamPreference ?: StreamPreference.DASH_FIRST,
             preferredLanguageName = preferredLanguageName,
             explicitSourceIndex = explicitSourceIndex,
-            sourceOrder = order
+            sourceOrder = order,
+            preferredLanguageOrder = effectiveLangOrder
         ).toMutableList()
         candidateIndex = -1
         applyTrackConstraints(clearAudioOverride = true, clearVideoOverride = true)
@@ -654,9 +689,17 @@ class TvPlayerManager(
         }
     }
 
-    fun updatePreferences(preferredLanguageName: String?, defaultMaxHeight: Int) {
+    fun updatePreferences(
+        preferredLanguageName: String?,
+        defaultMaxHeight: Int,
+        preferredLanguageOrder: List<String> = activePreferredLangOrder
+    ) {
         activePreferredLangName = preferredLanguageName
+        activePreferredLangOrder = preferredLanguageOrder
         preferredLangCode = mapLanguageToIso(preferredLanguageName)
+        preferredLangCodes = buildEffectiveAudioLanguageOrder(preferredLanguageName, preferredLanguageOrder)
+            .mapNotNull { mapLanguageToIso(it) }
+            .distinct()
         activeMaxHeight = defaultMaxHeight
         activeExactHeight = defaultMaxHeight
         appliedAudioOverrideForCurrentSource = false
@@ -672,7 +715,7 @@ class TvPlayerManager(
         player = buildPlayer()
         val ch = activeChannel
         if (ch != null && !isStoppedForBackground) {
-            playChannel(ch, activePreferredProvider, activePreferredLangName, activeMaxHeight)
+            playChannel(ch, activePreferredProvider, activePreferredLangName, activeMaxHeight, activePreferredLangOrder)
         }
     }
 
@@ -1432,6 +1475,22 @@ class TvPlayerManager(
             .build(callback)
     }
 
+    private fun buildEffectiveAudioLanguageOrder(
+        preferredLanguageName: String?,
+        preferredLanguageOrder: List<String>
+    ): List<String> {
+        val out = ArrayList<String>(preferredLanguageOrder.size + 1)
+        val first = preferredLanguageName?.trim().orEmpty()
+        if (first.isNotEmpty()) out.add(first)
+        for (lang in preferredLanguageOrder) {
+            val clean = lang.trim()
+            if (clean.isNotEmpty() && out.none { it.equals(clean, ignoreCase = true) }) {
+                out.add(clean)
+            }
+        }
+        return out
+    }
+
     private fun applyPreferredAudioByNameOrCode(tracks: Tracks, preferred: String): Boolean {
         val target = preferred.trim().lowercase()
         if (target.isEmpty()) return false
@@ -1443,6 +1502,7 @@ class TvPlayerManager(
                 val code = (fmt.language ?: "").lowercase().trim()
                 val label = (fmt.label ?: "").lowercase().trim()
                 val display = isoToDisplayName(code).lowercase()
+                val labelWords = if (label.isNotEmpty()) label.split(' ', '(', ')', '[', ']', '-', '_', '/') else emptyList()
                 val match = (code.isNotEmpty() && (code == iso || code.startsWith("$iso-"))) ||
                     (iso == "hi" && code == "hin") ||
                     (iso == "en" && code == "eng") ||
@@ -1456,9 +1516,12 @@ class TvPlayerManager(
                     (iso == "pa" && code == "pan") ||
                     (iso == "or" && code == "ori") ||
                     (iso == "ur" && code == "urd") ||
-                    (label.isNotEmpty() && label == target) ||
+                    (label.isNotEmpty() && (label == target || target in labelWords)) ||
                     display == target
                 if (match) {
+                    if (group.isSelected && group.isTrackSelected(i)) {
+                        return true
+                    }
                     val params = player.trackSelectionParameters.buildUpon()
                         .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
                         .build()
@@ -1529,9 +1592,9 @@ class TvPlayerManager(
             builder.setForceHighestSupportedBitrate(false)
             builder.setForceLowestBitrate(false)
         }
-        val lang = preferredLangCode
-        if (!lang.isNullOrBlank()) {
-            builder.setPreferredAudioLanguage(lang)
+        val langs = preferredLangCodes.ifEmpty { listOfNotNull(preferredLangCode) }
+        if (langs.isNotEmpty()) {
+            builder.setPreferredAudioLanguages(*langs.toTypedArray())
         } else {
             builder.setPreferredAudioLanguages()
         }
@@ -1587,6 +1650,7 @@ class TvPlayerManager(
         appliedAudioOverrideForCurrentSource = true
         activePreferredLangName = option.languageCode.ifBlank { option.label }
         preferredLangCode = mapLanguageToIso(option.label) ?: option.languageCode.ifBlank { null }
+        preferredLangCodes = listOfNotNull(preferredLangCode) + preferredLangCodes.filter { it != preferredLangCode }
         val params = player.trackSelectionParameters.buildUpon()
             .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
             .build()

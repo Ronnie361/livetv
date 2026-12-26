@@ -505,6 +505,9 @@ class SettingsStore(context: Context) {
         lastChannelNormalizedName = normalizedName
     }
 
+    fun enabledLanguages(): List<String> =
+        ALL_LANGUAGES.filter { it !in excludedLanguages }
+
     fun resetManifestUrls() {
         manifestUrls = listOf(decodeDefaultManifestUrl())
     }
@@ -558,8 +561,13 @@ class SettingsStore(context: Context) {
         private const val KEY_VISIBLE_BANNER_BUTTONS = "visible_banner_buttons"
         private const val KEY_BANNER_BUTTON_ORDER = "banner_button_order"
         // TV Guide is always visible; LIVE appears ONLY during catch-up replay.
-        // 'info' and 'source' start unticked by default.
-        val DEFAULT_BANNER_BUTTONS = setOf("audio", "captions", "numpad", "fav", "record")
+        // Captions, Record, Info, Switch Source, Quality, and PiP start unticked by default.
+        val DEFAULT_BANNER_BUTTONS = setOf("audio", "numpad", "fav")
+        val ALL_LANGUAGES = listOf(
+            "Hindi", "English", "Tamil", "Telugu", "Malayalam", "Kannada",
+            "Bengali", "Marathi", "Gujarati", "Punjabi", "Odia",
+            "Bhojpuri", "Assamese", "Urdu", "Japanese", "Korean", "Others"
+        )
         val DEFAULT_BANNER_BUTTON_ORDER = listOf("guide", "audio", "captions", "numpad", "fav", "record", "info", "source", "quality", "pip")
         val CUSTOMIZABLE_BANNER_BUTTONS = listOf(
             "audio" to "Audio Language",

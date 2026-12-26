@@ -451,4 +451,39 @@ class StreamRecorderAndCacheTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun defaultBannerButtonsHideCaptionsAndRecordByDefault() {
+        assertFalse("captions" in SettingsStore.DEFAULT_BANNER_BUTTONS)
+        assertFalse("record" in SettingsStore.DEFAULT_BANNER_BUTTONS)
+        assertTrue("audio" in SettingsStore.DEFAULT_BANNER_BUTTONS)
+        assertTrue("numpad" in SettingsStore.DEFAULT_BANNER_BUTTONS)
+        assertTrue("fav" in SettingsStore.DEFAULT_BANNER_BUTTONS)
+    }
+
+    @Test
+    fun streamResolverPrioritizesUserEnabledLanguagesBeforeExcludedRegionalDubs() {
+        val telSrc = StreamSource("", "", "JioTV", emptyList(), jioChannelId = "545", languageTag = "Telugu")
+        val tamSrc = StreamSource("", "", "JioTV", emptyList(), jioChannelId = "546", languageTag = "Tamil")
+        val hinSrc = StreamSource("", "", "JioTV", emptyList(), jioChannelId = "547", languageTag = "Hindi")
+        val untaggedSrc = StreamSource("", "", "JioTV", emptyList(), jioChannelId = "548", languageTag = "")
+        val nick = Channel(
+            number = 545,
+            name = "Nick",
+            normalizedName = "nick",
+            category = "Kids",
+            languages = listOf("Telugu", "Tamil", "Hindi"),
+            isHd = false,
+            poster = "",
+            sources = listOf(telSrc, tamSrc, untaggedSrc, hinSrc)
+        )
+
+        val ordered = StreamResolver.orderSourcesForChannel(
+            channel = nick,
+            preferredProvider = "JioTV",
+            preferredLanguageName = null,
+            preferredLanguageOrder = listOf("Hindi", "English")
+        )
+        assertEquals(listOf("Hindi", "", "Telugu", "Tamil"), ordered.map { it.second.languageTag })
+    }
 }

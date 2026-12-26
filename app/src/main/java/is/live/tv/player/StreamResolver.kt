@@ -189,22 +189,56 @@ object StreamResolver {
         return false
     }
 
+    private fun buildEffectiveLanguageOrder(
+        preferredLanguageName: String?,
+        preferredLanguageOrder: List<String>
+    ): List<String> {
+        val out = ArrayList<String>(preferredLanguageOrder.size + 1)
+        val first = preferredLanguageName?.trim().orEmpty()
+        if (first.isNotEmpty()) out.add(first)
+        for (lang in preferredLanguageOrder) {
+            val clean = lang.trim()
+            if (clean.isNotEmpty() && out.none { it.equals(clean, ignoreCase = true) }) {
+                out.add(clean)
+            }
+        }
+        return out
+    }
+
+    private fun languagePriorityRank(src: StreamSource, langOrder: List<String>): Int {
+        if (langOrder.isEmpty()) return 0
+        val tag = src.languageTag.trim().lowercase()
+        if (tag.isEmpty()) return langOrder.size
+        for (i in langOrder.indices) {
+            val pref = langOrder[i].lowercase()
+            if (tag == pref || tag.startsWith(pref.take(3)) || pref.startsWith(tag.take(3))) {
+                return i
+            }
+        }
+        return langOrder.size + 1
+    }
+
     fun orderSourcesForChannel(
         channel: Channel,
         preferredProvider: String? = null,
         preferredLanguageName: String? = null,
         explicitSourceIndex: Int = -1,
-        sourceOrder: List<String> = SettingsStore.DEFAULT_SOURCE_ORDER
+        sourceOrder: List<String> = SettingsStore.DEFAULT_SOURCE_ORDER,
+        preferredLanguageOrder: List<String> = emptyList()
     ): List<Pair<Int, StreamSource>> {
         val rankMap = HashMap<String, Int>(sourceOrder.size)
         sourceOrder.forEachIndexed { idx, key -> rankMap.putIfAbsent(key, idx) }
-        val langNorm = preferredLanguageName?.trim()?.lowercase().orEmpty()
+        val effectiveLangs = buildEffectiveLanguageOrder(preferredLanguageName, preferredLanguageOrder)
         return channel.sources.mapIndexed { idx, src -> idx to src }
             .sortedWith(
                 compareBy(
                     { (idx, src) ->
                         if (explicitSourceIndex >= 0 && idx == explicitSourceIndex) -1
                         else rankMap[sourceTier(src)] ?: sourceOrder.size
+                    },
+                    { (_, src) ->
+                        // Prefer user-chosen languages over non-selected regional dubs within the same tier.
+                        languagePriorityRank(src, effectiveLangs)
                     },
                     { (_, src) ->
                         // Within the same tier (e.g. JioTvPlus vs JioHotstar2 inside CNCVerse),
@@ -219,12 +253,6 @@ object StreamResolver {
                             src.provider.equals("JioHotstar2", ignoreCase = true) -> 1
                             else -> 2
                         }
-                    },
-                    { (_, src) ->
-                        if (langNorm.isNotEmpty() && src.languageTag.isNotBlank() &&
-                            (src.languageTag.equals(langNorm, ignoreCase = true) ||
-                                src.languageTag.lowercase().startsWith(langNorm.take(2)))
-                        ) 0 else 1
                     }
                 )
             )
@@ -245,10 +273,18 @@ object StreamResolver {
         streamPreference: StreamPreference = StreamPreference.DASH_FIRST,
         preferredLanguageName: String? = null,
         explicitSourceIndex: Int = -1,
-        sourceOrder: List<String> = SettingsStore.DEFAULT_SOURCE_ORDER
+        sourceOrder: List<String> = SettingsStore.DEFAULT_SOURCE_ORDER,
+        preferredLanguageOrder: List<String> = emptyList()
     ): List<PlaybackCandidate> {
         val result = ArrayList<PlaybackCandidate>()
-        for ((sourceIdx, source) in orderSourcesForChannel(channel, preferredProvider, preferredLanguageName, explicitSourceIndex, sourceOrder)) {
+        for ((sourceIdx, source) in orderSourcesForChannel(
+            channel,
+            preferredProvider,
+            preferredLanguageName,
+            explicitSourceIndex,
+            sourceOrder,
+            preferredLanguageOrder
+        )) {
             if (!channel.isCustomPlaylist && source.provider.equals(ChannelCatalogMerger.PROVIDER_JIO, ignoreCase = true)) {
                 if (!jioEnabled || !isJioLoggedIn || source.jioChannelId.isBlank() || source.jioChannelId in notInPlanIds) {
                     continue
@@ -531,11 +567,17 @@ class PlaybackSession {
         ch: Channel,
         preferredProvider: String? = null,
         cncEnabled: Boolean = true,
-        sourceOrder: List<String> = SettingsStore.DEFAULT_SOURCE_ORDER
+        sourceOrder: List<String> = SettingsStore.DEFAULT_SOURCE_ORDER,
+        preferredLanguageOrder: List<String> = emptyList()
     ): Long {
         generation++
         orderedBridgeIndices = if (cncEnabled) {
-            StreamResolver.orderSourcesForChannel(ch, preferredProvider, sourceOrder = sourceOrder)
+            StreamResolver.orderSourcesForChannel(
+                ch,
+                preferredProvider,
+                sourceOrder = sourceOrder,
+                preferredLanguageOrder = preferredLanguageOrder
+            )
                 .filter { (_, src) -> src.addonBase.isNotBlank() && src.rawCncId.isNotBlank() }
                 .map { it.first }
         } else {

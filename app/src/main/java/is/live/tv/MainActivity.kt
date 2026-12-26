@@ -242,14 +242,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private val epgGridAttemptedKeys = HashSet<String>()
     private var epgGridAttemptedResetMs: Long = 0L
     private var currentAccentColor: Int = Color.parseColor("#0A84FF")
-    private var gridOkLongPressTriggered: Boolean = false
-    private val gridOkLongPressRunnable = Runnable {
-        if (uiState == UiState.CHANNEL_LIST && !isPhonePortrait()) {
-            val selected = epgGridAdapter.getSelectedChannel() ?: return@Runnable
-            gridOkLongPressTriggered = true
-            showChannelInfoDialog(selected)
-        }
-    }
+    private var trackPickerItems: List<SimplePillItem> = emptyList()
+    private var trackPickerCursorIndex: Int = 0
 
     private var allChannels: List<Channel> = emptyList()
     private var activeZapList: List<Channel> = emptyList()
@@ -572,7 +566,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 updateVideoSurfaceAndBlur()
                 playerManager.updatePreferences(
                     preferredLanguageName = preferredLangOverride(currentChannel),
-                    defaultMaxHeight = settings.defaultQualityHeight
+                    defaultMaxHeight = settings.defaultQualityHeight,
+                    preferredLanguageOrder = preferredLangPriorityOrder(currentChannel)
                 )
                 applyAspectRatio()
                 updateBannerLabels()
@@ -653,7 +648,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 applySubtitleStyle()
                 playerManager.updatePreferences(
                     preferredLanguageName = preferredLangOverride(currentChannel),
-                    defaultMaxHeight = settings.defaultQualityHeight
+                    defaultMaxHeight = settings.defaultQualityHeight,
+                    preferredLanguageOrder = preferredLangPriorityOrder(currentChannel)
                 )
             },
             onSourceOrderChanged = {
@@ -1147,9 +1143,6 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 if (!isPhonePortrait()) {
                     setUiState(UiState.BANNER)
                 }
-            },
-            onChannelLongClick = { ch ->
-                showChannelInfoDialog(ch)
             }
         )
         epgGridAdapter = EpgGridAdapter(
@@ -1160,8 +1153,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 epgRepository.getCachedPrograms(jioId, ch.name)
             },
             onRequestPrograms = { ch -> requestEpgForGrid(ch) },
-            onCellClick = { ch, prog -> onEpgGridCellClick(ch, prog) },
-            onChannelLongClick = { ch -> showChannelInfoDialog(ch) }
+            onCellClick = { ch, prog -> onEpgGridCellClick(ch, prog) }
         )
         channelRecyclerView.layoutManager = LinearLayoutManager(this)
         channelRecyclerView.itemAnimator = null
@@ -1210,13 +1202,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         }
         btnBannerGuide.setOnClickListener {
             lastBannerFocusedViewId = it.id
-            if (activeZapList.isNotEmpty()) {
-                channelListHeader.text = activeFilterLabel
-                channelAdapter.submit(activeZapList, currentChannel?.normalizedName, settings.favourites)
-                setUiState(UiState.CHANNEL_LIST)
-            } else {
-                setUiState(UiState.TV_GUIDE)
-            }
+            openGuideView(toggle = false)
         }
         btnBannerQuality.setOnClickListener {
             lastBannerFocusedViewId = it.id
@@ -2640,7 +2626,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             channel = channel,
             preferredProvider = rememberedProvider,
             preferredLanguageName = preferredLanguage,
-            defaultMaxHeight = settings.defaultQualityHeight
+            defaultMaxHeight = settings.defaultQualityHeight,
+            preferredLanguageOrder = preferredLangPriorityOrder(channel)
         )
     }
 
@@ -3044,15 +3031,30 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         }
     }
 
-    private fun preferredLangOverride(channel: Channel? = currentChannel): String? {
+    private fun preferredLangPriorityOrder(channel: Channel? = currentChannel): List<String> {
+        val out = ArrayList<String>()
         if (channel != null) {
-            settings.getPreferredAudioForChannel(channel.normalizedName)?.let { return it }
+            settings.getPreferredAudioForChannel(channel.normalizedName)?.trim()?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
         }
-        val explicit = settings.preferredAudioLang
-        if (explicit.isNotBlank()) return explicit
+        val explicit = settings.preferredAudioLang.trim()
+        if (explicit.isNotEmpty() && out.none { it.equals(explicit, ignoreCase = true) }) {
+            out.add(explicit)
+        }
         val mode = activeFilterMode
-        return if (mode is FilterMode.Category) mode.language else null
+        val catLang = if (mode is FilterMode.Category) mode.language?.trim() else null
+        if (!catLang.isNullOrEmpty() && out.none { it.equals(catLang, ignoreCase = true) }) {
+            out.add(catLang)
+        }
+        for (enabledLang in settings.enabledLanguages()) {
+            if (out.none { it.equals(enabledLang, ignoreCase = true) }) {
+                out.add(enabledLang)
+            }
+        }
+        return out
     }
+
+    private fun preferredLangOverride(channel: Channel? = currentChannel): String? =
+        preferredLangPriorityOrder(channel).firstOrNull()
 
     private fun zapBy(delta: Int) {
         val pool = ChannelZapNavigator.visiblePool(activeZapList, allChannels, settings.excludedLanguages)
@@ -3147,11 +3149,28 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         timeView.text = "${epgTimeFormat.format(Date(p.startMs))} - ${epgTimeFormat.format(Date(p.stopMs))}"
     }
 
+    private fun openGuideView(toggle: Boolean) {
+        if (toggle && (uiState == UiState.CHANNEL_LIST || uiState == UiState.TV_GUIDE)) {
+            setUiState(UiState.FULLSCREEN)
+            return
+        }
+        if (activeZapList.isNotEmpty()) {
+            channelListHeader.text = activeFilterLabel
+            channelAdapter.submit(activeZapList, currentChannel?.normalizedName, settings.favourites)
+            setUiState(UiState.CHANNEL_LIST)
+        } else {
+            setUiState(UiState.TV_GUIDE)
+        }
+    }
+
     private fun openQualityPicker() {
         trackPickerMode = TrackPickerMode.QUALITY
         qualityOptions = playerManager.getAvailableVideoQualities()
+        val items = qualityOptions.map { SimplePillItem("q:${it.maxHeight}", it.label) }
+        trackPickerItems = items
+        trackPickerCursorIndex = 0
         trackPickerTitle.text = "Video Quality"
-        trackPickerAdapter.submitList(qualityOptions.map { SimplePillItem("q:${it.maxHeight}", it.label) })
+        trackPickerAdapter.submitList(items)
         setUiState(UiState.TRACK_PICKER)
     }
 
@@ -3200,6 +3219,11 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             showToast("Only default audio available")
             return
         }
+        trackPickerItems = items
+        val curAudioLabel = playerManager.currentSelectedAudioLabel()
+        trackPickerCursorIndex = items.indexOfFirst {
+            it.value == "Active" || it.title.equals(curAudioLabel, ignoreCase = true)
+        }.coerceAtLeast(0)
         trackPickerTitle.text = "Audio Language"
         trackPickerAdapter.submitList(items)
         setUiState(UiState.TRACK_PICKER)
@@ -3220,6 +3244,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 add(SimplePillItem("cc:$idx", opt.label, badge))
             }
         }
+        trackPickerItems = items
+        trackPickerCursorIndex = 0
         trackPickerTitle.text = "Captions / Subtitles"
         trackPickerAdapter.submitList(items)
         setUiState(UiState.TRACK_PICKER)
@@ -3233,22 +3259,24 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         }
         trackPickerMode = TrackPickerMode.SOURCE
         val activeIdx = playerManager.getActiveStreamSnapshot()?.candidate?.sourceIndex ?: -1
+        val items = ch.sources.mapIndexed { idx, src ->
+            val lang = if (src.languageTag.isNotBlank()) " · ${src.languageTag}" else ""
+            val badge = if (idx == activeIdx) "Active" else if (src.jioChannelId.isNotBlank()) "ID ${src.jioChannelId}" else ""
+            SimplePillItem("s:$idx", "${idx + 1}. ${src.provider}$lang", badge)
+        }
+        trackPickerItems = items
+        trackPickerCursorIndex = activeIdx.coerceIn(0, (items.size - 1).coerceAtLeast(0))
         trackPickerTitle.text = "Switch Source (${ch.sources.size})"
-        trackPickerAdapter.submitList(
-            ch.sources.mapIndexed { idx, src ->
-                val lang = if (src.languageTag.isNotBlank()) " · ${src.languageTag}" else ""
-                val badge = if (idx == activeIdx) "Active" else if (src.jioChannelId.isNotBlank()) "ID ${src.jioChannelId}" else ""
-                SimplePillItem("s:$idx", "${idx + 1}. ${src.provider}$lang", badge)
-            }
-        )
+        trackPickerAdapter.submitList(items)
         setUiState(UiState.TRACK_PICKER)
     }
 
-    private fun onTrackPickerSelected(item: SimplePillItem) {
+    private fun applyTrackItem(item: SimplePillItem): String? {
         when (trackPickerMode) {
             TrackPickerMode.QUALITY -> if (item.id.startsWith("q:")) {
                 val h = item.id.removePrefix("q:").toIntOrNull() ?: 0
                 playerManager.selectVideoQuality(h)
+                return "Quality: ${item.title}"
             }
             TrackPickerMode.AUDIO -> {
                 if (item.id.startsWith("a:")) {
@@ -3259,47 +3287,72 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                             val chosen = opt.languageCode.ifBlank { opt.label }
                             settings.setPreferredAudioForChannel(ch.normalizedName, chosen)
                         }
+                        return "Audio: ${opt.label}"
                     }
                 } else if (item.id.startsWith("al:")) {
                     val parts = item.id.removePrefix("al:").split(":", limit = 2)
-                    val srcIdx = parts.getOrNull(0)?.toIntOrNull() ?: return
+                    val srcIdx = parts.getOrNull(0)?.toIntOrNull() ?: return null
                     val lang = parts.getOrNull(1).orEmpty()
-                    val ch = currentChannel ?: return
+                    val ch = currentChannel ?: return null
                     if (lang.isNotBlank()) settings.setPreferredAudioForChannel(ch.normalizedName, lang)
                     playerManager.playChannelFromSource(
                         channel = ch,
                         sourceIndex = srcIdx,
                         preferredLanguageName = lang,
-                        defaultMaxHeight = settings.defaultQualityHeight
+                        defaultMaxHeight = settings.defaultQualityHeight,
+                        preferredLanguageOrder = preferredLangPriorityOrder(ch)
                     )
-                    showToast("Audio: $lang")
+                    return "Audio: $lang"
                 }
             }
             TrackPickerMode.CAPTIONS -> {
                 if (item.id == "cc:off") {
                     playerManager.selectSubtitleTrack(null)
-                    showToast("Captions off")
+                    return "Captions off"
                 } else if (item.id.startsWith("cc:")) {
                     val idx = item.id.removePrefix("cc:").toIntOrNull() ?: 0
                     subtitleOptions.getOrNull(idx)?.let { opt ->
                         playerManager.selectSubtitleTrack(opt)
-                        showToast("Captions: ${opt.label}")
+                        return "Captions: ${opt.label}"
                     }
                 }
             }
             TrackPickerMode.SOURCE -> if (item.id.startsWith("s:")) {
-                val idx = item.id.removePrefix("s:").toIntOrNull() ?: return
-                val ch = currentChannel ?: return
-                val chosenSrc = ch.sources.getOrNull(idx) ?: return
+                val idx = item.id.removePrefix("s:").toIntOrNull() ?: return null
+                val ch = currentChannel ?: return null
+                val chosenSrc = ch.sources.getOrNull(idx) ?: return null
                 settings.setPreferredSource(ch.normalizedName, chosenSrc.provider)
                 playerManager.playChannelFromSource(
                     channel = ch,
                     sourceIndex = idx,
                     preferredLanguageName = preferredLangOverride(ch),
-                    defaultMaxHeight = settings.defaultQualityHeight
+                    defaultMaxHeight = settings.defaultQualityHeight,
+                    preferredLanguageOrder = preferredLangPriorityOrder(ch)
                 )
-                showToast("Switched source: ${chosenSrc.provider}")
+                return "Switched source: ${chosenSrc.provider}"
             }
+        }
+        return null
+    }
+
+    private fun cycleActiveTrackPicker() {
+        val items = trackPickerItems
+        if (items.isEmpty()) return
+        trackPickerCursorIndex = (trackPickerCursorIndex + 1) % items.size
+        val nextItem = items[trackPickerCursorIndex]
+        val toast = applyTrackItem(nextItem)
+        updateBannerLabels()
+        trackPickerRecyclerView.post {
+            trackPickerRecyclerView.scrollToPosition(trackPickerCursorIndex)
+            trackPickerRecyclerView.findViewHolderForAdapterPosition(trackPickerCursorIndex)?.itemView?.requestFocus()
+        }
+        if (!toast.isNullOrBlank()) showToast(toast)
+    }
+
+    private fun onTrackPickerSelected(item: SimplePillItem) {
+        val toast = applyTrackItem(item)
+        if (!toast.isNullOrBlank() && trackPickerMode != TrackPickerMode.QUALITY) {
+            showToast(toast)
         }
         updateBannerLabels()
         setUiState(UiState.BANNER)
@@ -3310,9 +3363,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         uiState = next
         mainHandler.removeCallbacks(hideBannerRunnable)
         mainHandler.removeCallbacks(hideTvGuideRunnable)
-        mainHandler.removeCallbacks(gridOkLongPressRunnable)
         mainHandler.removeCallbacks(catchupSeekUpdateRunnable)
-        gridOkLongPressTriggered = false
 
         // Stop stream when entering Settings; resume when returning to player UI
         if (next == UiState.SETTINGS && prev != UiState.SETTINGS) {
@@ -3521,16 +3572,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 }
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
                     if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                        gridOkLongPressTriggered = false
-                        mainHandler.removeCallbacks(gridOkLongPressRunnable)
-                        mainHandler.postDelayed(gridOkLongPressRunnable, 600L)
-                    } else if (event.action == KeyEvent.ACTION_UP) {
-                        mainHandler.removeCallbacks(gridOkLongPressRunnable)
-                        if (!gridOkLongPressTriggered) {
-                            val ch = epgGridAdapter.getSelectedChannel()
-                            if (ch != null) onEpgGridCellClick(ch, epgGridAdapter.getSelectedProgram())
-                        }
-                        gridOkLongPressTriggered = false
+                        val ch = epgGridAdapter.getSelectedChannel()
+                        if (ch != null) onEpgGridCellClick(ch, epgGridAdapter.getSelectedProgram())
                     }
                     return true
                 }
@@ -3590,6 +3633,47 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         if (keyCode == KeyEvent.KEYCODE_MENU) {
             setUiState(if (uiState == UiState.TV_GUIDE) UiState.FULLSCREEN else UiState.TV_GUIDE)
             return true
+        }
+        // STB & JioSTB colored remote buttons + dedicated media/guide keys
+        if (!isSearchMode && uiState !in setOf(UiState.SETUP, UiState.SETTINGS, UiState.DONATE, UiState.NUM_PAD)) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_PROG_RED, KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK -> {
+                    if (uiState == UiState.TRACK_PICKER && trackPickerMode == TrackPickerMode.AUDIO) {
+                        cycleActiveTrackPicker()
+                    } else if (currentChannel != null) {
+                        openAudioPicker()
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_PROG_GREEN -> {
+                    if (uiState == UiState.TRACK_PICKER && trackPickerMode == TrackPickerMode.QUALITY) {
+                        cycleActiveTrackPicker()
+                    } else if (currentChannel != null) {
+                        openQualityPicker()
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_PROG_YELLOW, KeyEvent.KEYCODE_GUIDE, KeyEvent.KEYCODE_TV_CONTENTS_MENU -> {
+                    openGuideView(toggle = true)
+                    return true
+                }
+                KeyEvent.KEYCODE_PROG_BLUE -> {
+                    if (uiState == UiState.TRACK_PICKER && trackPickerMode == TrackPickerMode.SOURCE) {
+                        setUiState(UiState.FULLSCREEN)
+                    } else if (currentChannel != null) {
+                        openSourcePicker()
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_INFO -> {
+                    currentChannel?.let { showChannelInfoDialog(it) }
+                    return true
+                }
+                KeyEvent.KEYCODE_CAPTIONS -> {
+                    if (currentChannel != null) openCaptionsPicker()
+                    return true
+                }
+            }
         }
         if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
             (keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE && !playerManager.isPaused()) ||

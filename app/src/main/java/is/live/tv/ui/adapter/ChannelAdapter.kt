@@ -15,7 +15,7 @@ import `is`.live.tv.ui.image.ThumbLoader
 class ChannelAdapter(
     private val thumbLoader: ThumbLoader,
     private val onChannelClick: (Channel) -> Unit,
-    private val onChannelLongClick: (Channel) -> Unit
+    private val onChannelLongClick: ((Channel) -> Unit)? = null
 ) : RecyclerView.Adapter<ChannelAdapter.Holder>() {
 
     private var channels: List<Channel> = emptyList()
@@ -86,9 +86,14 @@ class ChannelAdapter(
         thumbLoader.load(holder.thumb, ch.poster, 176, 100)
 
         holder.itemView.setOnClickListener { onChannelClick(ch) }
-        holder.itemView.setOnLongClickListener {
-            onChannelLongClick(ch)
-            true
+        if (onChannelLongClick != null) {
+            holder.itemView.setOnLongClickListener {
+                onChannelLongClick.invoke(ch)
+                true
+            }
+        } else {
+            holder.itemView.setOnLongClickListener(null)
+            holder.itemView.isLongClickable = false
         }
     }
 

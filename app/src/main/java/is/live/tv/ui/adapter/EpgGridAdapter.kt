@@ -31,7 +31,7 @@ class EpgGridAdapter(
     private val lookupCachedPrograms: (Channel) -> List<EpgProgram>,
     private val onRequestPrograms: (Channel) -> Unit,
     private val onCellClick: (Channel, EpgProgram?) -> Unit,
-    private val onChannelLongClick: (Channel) -> Unit
+    private val onChannelLongClick: ((Channel) -> Unit)? = null
 ) : RecyclerView.Adapter<EpgGridAdapter.Holder>() {
 
     private var channels: List<Channel> = emptyList()
@@ -180,9 +180,14 @@ class EpgGridAdapter(
             notifyItemChanged(position)
             onCellClick(ch, null)
         }
-        holder.channelLabel.setOnLongClickListener {
-            onChannelLongClick(ch)
-            true
+        if (onChannelLongClick != null) {
+            holder.channelLabel.setOnLongClickListener {
+                onChannelLongClick.invoke(ch)
+                true
+            }
+        } else {
+            holder.channelLabel.setOnLongClickListener(null)
+            holder.channelLabel.isLongClickable = false
         }
 
         val lane = holder.timelineLane
@@ -221,9 +226,14 @@ class EpgGridAdapter(
                     selectedRow = position
                     onCellClick(ch, null)
                 }
-                setOnLongClickListener {
-                    onChannelLongClick(ch)
-                    true
+                if (onChannelLongClick != null) {
+                    setOnLongClickListener {
+                        onChannelLongClick.invoke(ch)
+                        true
+                    }
+                } else {
+                    setOnLongClickListener(null)
+                    isLongClickable = false
                 }
             }
             lane.addView(placeholder)
@@ -289,9 +299,14 @@ class EpgGridAdapter(
                     notifyItemChanged(position)
                     onCellClick(ch, p)
                 }
-                setOnLongClickListener {
-                    onChannelLongClick(ch)
-                    true
+                if (onChannelLongClick != null) {
+                    setOnLongClickListener {
+                        onChannelLongClick.invoke(ch)
+                        true
+                    }
+                } else {
+                    setOnLongClickListener(null)
+                    isLongClickable = false
                 }
             }
             lane.addView(cell)
