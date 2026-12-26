@@ -14,6 +14,7 @@ import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 import `is`.live.tv.R
 import `is`.live.tv.data.jio.EpgProgram
+import `is`.live.tv.data.jio.JioClock
 import `is`.live.tv.data.model.Channel
 import `is`.live.tv.ui.AccentStyler
 import java.text.SimpleDateFormat
@@ -66,7 +67,7 @@ class EpgGridAdapter(
         playingNormalizedName = playingName
         windowStartMs = winStartMs
         selectedRow = initialRow.coerceIn(0, (newChannels.size - 1).coerceAtLeast(0))
-        selectedProgramIdx = findCurrentProgramIndex(newChannels.getOrNull(selectedRow), System.currentTimeMillis())
+        selectedProgramIdx = findCurrentProgramIndex(newChannels.getOrNull(selectedRow), JioClock.nowMs())
         notifyDataSetChanged()
     }
 
@@ -83,7 +84,7 @@ class EpgGridAdapter(
     fun moveSelectionVertical(delta: Int): Int {
         if (channels.isEmpty()) return 0
         val curProg = getSelectedProgram()
-        val targetMidMs = curProg?.let { (it.startMs + it.stopMs) / 2L } ?: System.currentTimeMillis()
+        val targetMidMs = curProg?.let { (it.startMs + it.stopMs) / 2L } ?: JioClock.nowMs()
         val oldRow = selectedRow
         val newRow = (selectedRow + delta).coerceIn(0, channels.lastIndex)
         if (newRow == oldRow) return newRow
@@ -121,7 +122,7 @@ class EpgGridAdapter(
         val idx = channels.indexOfFirst { it.normalizedName == normalizedName }
         if (idx >= 0) {
             if (idx == selectedRow) {
-                selectedProgramIdx = findCurrentProgramIndex(channels[idx], System.currentTimeMillis())
+                selectedProgramIdx = findCurrentProgramIndex(channels[idx], JioClock.nowMs())
             }
             notifyItemChanged(idx)
         }
@@ -174,7 +175,7 @@ class EpgGridAdapter(
         holder.channelLabel.setOnClickListener {
             val prev = selectedRow
             selectedRow = position
-            selectedProgramIdx = findCurrentProgramIndex(ch, System.currentTimeMillis())
+            selectedProgramIdx = findCurrentProgramIndex(ch, JioClock.nowMs())
             if (prev != position) notifyItemChanged(prev)
             notifyItemChanged(position)
             onCellClick(ch, null)
@@ -188,10 +189,13 @@ class EpgGridAdapter(
         lane.removeAllViews()
 
         val allProgs = lookupCachedPrograms(ch)
-        if (allProgs.isEmpty()) {
+        val nowMs = JioClock.nowMs()
+        val vis = allProgs.filter { it.stopMs > windowStartMs && it.startMs < windowStartMs + WINDOW_DURATION_MS }
+        val maxStop = allProgs.maxOfOrNull { it.stopMs } ?: 0L
+        val winEnd = windowStartMs + WINDOW_DURATION_MS
+        if (allProgs.isEmpty() || (winEnd > nowMs && (vis.isEmpty() || maxStop < winEnd))) {
             onRequestPrograms(ch)
         }
-        val vis = allProgs.filter { it.stopMs > windowStartMs && it.startMs < windowStartMs + WINDOW_DURATION_MS }
         val blockRadius = 8f * d
         val gapPx = (3f * d).roundToInt().coerceAtLeast(1)
 
@@ -227,7 +231,6 @@ class EpgGridAdapter(
         }
 
         val winStart = windowStartMs
-        val winEnd = winStart + WINDOW_DURATION_MS
         var cursorMs = winStart
 
         vis.forEachIndexed { idx, p ->

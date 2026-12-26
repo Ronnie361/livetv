@@ -21,7 +21,10 @@ data class EpgSlotTriple(
     val fromNativeJio: Boolean
 )
 
-class EpgRepository(private val cacheDir: File) {
+class EpgRepository(
+    private val cacheDir: File,
+    private val nativeDayProvider: ((channelId: String, offset: Int, bust: Boolean) -> List<EpgProgram>)? = null
+) {
 
     private val nativeCache = ConcurrentHashMap<String, Pair<Long, List<EpgProgram>>>()
     @Volatile private var inlineEpgMap: Map<String, List<EpgProgram>> = emptyMap()
@@ -86,7 +89,11 @@ class EpgRepository(private val cacheDir: File) {
     }
 
     /** Instant in-memory / disk-cache lookup with zero network blocking (great for Timeline EPG Grid). */
-    fun getCachedPrograms(jioChannelId: String, channelName: String): List<EpgProgram> {
+    fun getCachedPrograms(
+        jioChannelId: String,
+        channelName: String,
+        nowMs: Long = JioClock.nowMs()
+    ): List<EpgProgram> {
         if (jioChannelId.startsWith("sam:")) {
             val rawSamId = jioChannelId.removePrefix("sam:")
             xmltvMap[rawSamId]?.takeIf { it.isNotEmpty() }?.let { return it }
@@ -95,20 +102,47 @@ class EpgRepository(private val cacheDir: File) {
         if (jioChannelId.startsWith(XiaomiTvPlusRepository.EPG_PREFIX)) {
             XiaomiTvPlusRepository.getCachedEpg(jioChannelId).takeIf { it.isNotEmpty() }?.let { return it }
         }
+        var staleNativeFallback: List<EpgProgram>? = null
         if (jioChannelId.isNotBlank() && jioChannelId.all { it.isDigit() }) {
-            nativeCache[jioChannelId]?.second?.takeIf { it.isNotEmpty() }?.let { return it }
-            readDiskCache(jioChannelId)?.takeIf { it.isNotEmpty() }?.let {
-                nativeCache[jioChannelId] = System.currentTimeMillis() to it
-                return it
+            val mem = nativeCache[jioChannelId]
+            val nativeList = if (mem != null && mem.second.isNotEmpty()) {
+                mem.second
+            } else {
+                readDiskCacheEntry(jioChannelId, maxAgeMs = 12L * 3600_000L, nowMs = nowMs)?.let { (savedAtMs, list) ->
+                    // Preserve real disk mtime so getNativeProgramsCached still knows when disk cache is stale!
+                    nativeCache.putIfAbsent(jioChannelId, savedAtMs to list)
+                    list
+                }
+            }
+            if (!nativeList.isNullOrEmpty()) {
+                if (hasActiveOrUpcomingCoverage(nativeList, nowMs)) {
+                    return nativeList
+                }
+                staleNativeFallback = nativeList
             }
         }
+        val xmltvList = lookupXmltvPrograms(jioChannelId, channelName)
+        if (!xmltvList.isNullOrEmpty()) {
+            return if (staleNativeFallback != null && hasActiveOrUpcomingCoverage(xmltvList, nowMs)) {
+                mergePrograms(xmltvList, staleNativeFallback)
+            } else if (staleNativeFallback == null || hasActiveOrUpcomingCoverage(xmltvList, nowMs)) {
+                xmltvList
+            } else {
+                staleNativeFallback
+            }
+        }
+        return staleNativeFallback ?: emptyList()
+    }
+
+    private fun lookupXmltvPrograms(jioChannelId: String, channelName: String): List<EpgProgram>? {
         val keyId = jioChannelId.trim()
         if (keyId.isNotEmpty()) {
             (xmltvMap[keyId] ?: xmltvMap["jtv$keyId"] ?: xmltvMap["$keyId.in"])?.takeIf { it.isNotEmpty() }?.let { return it }
         }
         val normName = normalizeName(channelName)
         val baseName = normalizeName(ChannelLanguage.detect(channelName).base)
-        return xmltvByName[normName] ?: xmltvByName[baseName] ?: emptyList()
+        return xmltvByName[normName]?.takeIf { it.isNotEmpty() }
+            ?: xmltvByName[baseName]?.takeIf { it.isNotEmpty() }
     }
 
     fun getDayProgramsForChannel(
@@ -133,24 +167,27 @@ class EpgRepository(private val cacheDir: File) {
         }
 
         // 1. Official JioTV native EPG works for ALL numeric Jio IDs (even channels not in plan!)
+        var nativeFallback: List<EpgProgram> = emptyList()
         if (preferNativeJio && jioChannelId.isNotBlank() && jioChannelId.all { it.isDigit() }) {
             val native = getNativeProgramsCached(jioChannelId, nowMs)
-            if (native.isNotEmpty()) {
+            if (hasActiveOrUpcomingCoverage(native, nowMs)) {
                 return native to true
             }
+            nativeFallback = native
         }
 
         // 2. Fallback to XMLTV feeds (skip synchronous blocking load when invoked by EPG Grid rows)
         if (allowXmltvLoad) {
             ensureXmltvLoaded()
         }
-        val keyId = jioChannelId.trim()
-        val listById = if (keyId.isNotEmpty()) xmltvMap[keyId] ?: xmltvMap["jtv$keyId"] ?: xmltvMap["$keyId.in"] else null
-        val normName = normalizeName(channelName)
-        val baseName = normalizeName(ChannelLanguage.detect(channelName).base)
-        val list = listById ?: xmltvByName[normName] ?: xmltvByName[baseName]
+        val list = lookupXmltvPrograms(jioChannelId, channelName)
         if (!list.isNullOrEmpty()) {
-            return list to false
+            val merged = if (nativeFallback.isNotEmpty()) mergePrograms(nativeFallback, list) else list
+            val usedLiveNative = hasActiveOrUpcomingCoverage(nativeFallback, nowMs)
+            return merged to usedLiveNative
+        }
+        if (nativeFallback.isNotEmpty()) {
+            return nativeFallback to true
         }
         return emptyList<EpgProgram>() to false
     }
@@ -167,37 +204,124 @@ class EpgRepository(private val cacheDir: File) {
 
     private fun getNativeProgramsCached(channelId: String, nowMs: Long): List<EpgProgram> {
         val cached = nativeCache[channelId]
-        if (cached != null && (nowMs - cached.first) in 0L until NATIVE_CACHE_TTL_MS) {
+        if (cached != null &&
+            (nowMs - cached.first) in 0L until NATIVE_CACHE_TTL_MS &&
+            hasActiveOrUpcomingCoverage(cached.second, nowMs, minFutureMarginMs = NATIVE_LOOKAHEAD_MARGIN_MS)
+        ) {
             return cached.second
         }
-        val disk = readDiskCache(channelId, maxAgeMs = DISK_CACHE_TTL_MS, nowMs = nowMs)
-        if (!disk.isNullOrEmpty()) {
-            nativeCache[channelId] = nowMs to disk
-            return disk
+        val disk = readDiskCacheEntry(channelId, maxAgeMs = DISK_CACHE_TTL_MS, nowMs = nowMs)
+        if (disk != null &&
+            (nowMs - disk.first) in 0L until DISK_CACHE_TTL_MS &&
+            hasActiveOrUpcomingCoverage(disk.second, nowMs, minFutureMarginMs = NATIVE_LOOKAHEAD_MARGIN_MS)
+        ) {
+            nativeCache[channelId] = disk.first to disk.second
+            return disk.second
         }
-        val combined = ArrayList<EpgProgram>(64)
-        val today = getNativeDayValidated(channelId, offset = 0, nowMs = nowMs)
-        val yesterday = getNativeDayValidated(channelId, offset = -1, nowMs = nowMs)
+
+        val targetTodayDay = istDay(nowMs)
+        val combined = ArrayList<EpgProgram>(96)
+        val raw0 = loadNativeDay(channelId, offset = 0, bust = false)
+        val day0 = guideDay(raw0)
+
+        var today: List<EpgProgram> = emptyList()
+        var yesterday: List<EpgProgram> = emptyList()
+        var serverShift = 0
+
+        when {
+            raw0.isNotEmpty() && day0 == targetTodayDay -> {
+                today = raw0
+                yesterday = loadNativeDayValidated(channelId, targetDay = targetTodayDay - 1L, nominalOffset = -1, alreadyFetched = null)
+            }
+            raw0.isNotEmpty() && day0 == targetTodayDay - 1L -> {
+                // JioTV EPG server/CDN still treats yesterday as offset=0 shortly after 00:00 IST.
+                yesterday = raw0
+                val raw1 = loadNativeDay(channelId, offset = 1, bust = false)
+                when (guideDay(raw1)) {
+                    targetTodayDay -> {
+                        today = raw1
+                        serverShift = 1
+                    }
+                    targetTodayDay + 1L -> {
+                        // CDN edge returned stale offset=0 while offset=1 already pointed to tomorrow.
+                        val busted0 = loadNativeDay(channelId, offset = 0, bust = true)
+                        today = if (guideDay(busted0) == targetTodayDay) busted0 else emptyList()
+                        if (raw1.isNotEmpty()) combined.addAll(raw1)
+                    }
+                    else -> {
+                        val busted0 = loadNativeDay(channelId, offset = 0, bust = true)
+                        today = if (guideDay(busted0) == targetTodayDay) busted0 else raw1
+                    }
+                }
+            }
+            else -> {
+                today = loadNativeDayValidated(channelId, targetDay = targetTodayDay, nominalOffset = 0, alreadyFetched = raw0)
+                yesterday = loadNativeDayValidated(channelId, targetDay = targetTodayDay - 1L, nominalOffset = -1, alreadyFetched = null)
+            }
+        }
+
         combined.addAll(yesterday)
         combined.addAll(today)
-        if (today.isEmpty() || today.maxOf { it.stopMs } < nowMs + 2 * 3600_000L) {
-            combined.addAll(getNativeDayValidated(channelId, offset = 1, nowMs = nowMs))
+        val todayMaxStop = today.maxOfOrNull { it.stopMs } ?: 0L
+        if (today.isEmpty() || todayMaxStop < nowMs + FUTURE_LOOKAHEAD_MS) {
+            val tomorrow = loadNativeDayValidated(
+                channelId = channelId,
+                targetDay = targetTodayDay + 1L,
+                nominalOffset = 1 + serverShift,
+                alreadyFetched = null
+            )
+            combined.addAll(tomorrow)
         }
+
         val sorted = combined.distinctBy { "${it.startMs}_${it.title}" }.sortedBy { it.startMs }
         if (sorted.isNotEmpty()) {
             nativeCache[channelId] = nowMs to sorted
             writeDiskCache(channelId, sorted)
+            return sorted
         }
-        return sorted
+        return disk?.second ?: cached?.second ?: emptyList()
     }
 
-    private fun readDiskCache(channelId: String, maxAgeMs: Long = 12L * 3600_000L, nowMs: Long = System.currentTimeMillis()): List<EpgProgram>? {
+    private fun loadNativeDay(channelId: String, offset: Int, bust: Boolean): List<EpgProgram> =
+        nativeDayProvider?.invoke(channelId, offset, bust) ?: fetchNativeDay(channelId, offset, bust)
+
+    private fun loadNativeDayValidated(
+        channelId: String,
+        targetDay: Long,
+        nominalOffset: Int,
+        alreadyFetched: List<EpgProgram>?
+    ): List<EpgProgram> {
+        val first = alreadyFetched ?: loadNativeDay(channelId, nominalOffset, bust = false)
+        if (first.isNotEmpty() && guideDay(first) == targetDay) return first
+        if (alreadyFetched == null && first.isEmpty()) return emptyList()
+        val busted = loadNativeDay(channelId, nominalOffset, bust = true)
+        val bustedDay = guideDay(busted)
+        if (bustedDay == targetDay) return busted
+        if (bustedDay == targetDay - 1L) {
+            val next = loadNativeDay(channelId, nominalOffset + 1, bust = false)
+            if (guideDay(next) == targetDay) return next
+        } else if (bustedDay == targetDay + 1L) {
+            val prev = loadNativeDay(channelId, nominalOffset - 1, bust = false)
+            if (guideDay(prev) == targetDay) return prev
+        }
+        return if (busted.isNotEmpty() && bustedDay == targetDay) busted else if (first.isNotEmpty() && guideDay(first) == targetDay) first else busted.ifEmpty { first }
+    }
+
+    private fun readDiskCache(channelId: String, maxAgeMs: Long = 12L * 3600_000L, nowMs: Long = System.currentTimeMillis()): List<EpgProgram>? =
+        readDiskCacheEntry(channelId, maxAgeMs, nowMs)?.second
+
+    private fun readDiskCacheEntry(
+        channelId: String,
+        maxAgeMs: Long = 12L * 3600_000L,
+        nowMs: Long = System.currentTimeMillis()
+    ): Pair<Long, List<EpgProgram>>? {
         val f = File(diskCacheDir, "$channelId.json")
         if (!f.exists() || f.length() == 0L) return null
-        if ((nowMs - f.lastModified()) > maxAgeMs) return null
+        val mtime = f.lastModified()
+        if ((nowMs - mtime) > maxAgeMs) return null
         return try {
             val arr = org.json.JSONArray(f.readText(Charsets.UTF_8))
-            buildList(arr.length()) {
+            val list = buildList(arr.length()) {
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val title = o.optString("t", "").trim()
@@ -218,6 +342,7 @@ class EpgRepository(private val cacheDir: File) {
                     )
                 }
             }
+            if (list.isEmpty()) null else (mtime to list)
         } catch (_: Exception) {
             null
         }
@@ -324,8 +449,12 @@ class EpgRepository(private val cacheDir: File) {
         val byName = HashMap<String, List<EpgProgram>>(mergedIdToNames.size)
         for ((cid, names) in mergedIdToNames) {
             val progs = idSnap[cid] ?: continue
+            val maxStop = progs.maxOfOrNull { it.stopMs } ?: 0L
             for (n in names) {
-                if (n.isNotEmpty() && n !in byName) {
+                if (n.isEmpty()) continue
+                val existing = byName[n]
+                val existingMaxStop = existing?.maxOfOrNull { it.stopMs } ?: -1L
+                if (existing == null || maxStop > existingMaxStop || (maxStop == existingMaxStop && progs.size > existing.size)) {
                     byName[n] = progs
                 }
             }
@@ -567,6 +696,8 @@ class EpgRepository(private val cacheDir: File) {
         private const val FUTURE_WINDOW_MS = 36L * 3600_000L
         private const val NATIVE_CACHE_TTL_MS = 3L * 60L * 60L * 1000L
         private const val DISK_CACHE_TTL_MS = 3L * 60L * 60L * 1000L
+        private const val NATIVE_LOOKAHEAD_MARGIN_MS = 60L * 60_000L
+        private const val FUTURE_LOOKAHEAD_MS = 6L * 3600_000L
         private const val CATCHUP_WINDOW_MS = 7L * 24L * 60L * 60L * 1000L
         private const val DAY_MS = 24L * 60L * 60L * 1000L
         private const val IST_OFFSET_MS = (5L * 60L + 30L) * 60L * 1000L
@@ -634,6 +765,38 @@ class EpgRepository(private val cacheDir: File) {
                 }
                 event = xpp.next()
             }
+        }
+
+        internal fun hasActiveOrUpcomingCoverage(
+            programs: List<EpgProgram>,
+            nowMs: Long,
+            minFutureMarginMs: Long = 0L
+        ): Boolean {
+            if (programs.isEmpty()) return false
+            val target = nowMs + minFutureMarginMs
+            return programs.any { it.stopMs > target }
+        }
+
+        internal fun mergePrograms(primary: List<EpgProgram>, secondary: List<EpgProgram>): List<EpgProgram> {
+            if (secondary.isEmpty()) return primary
+            if (primary.isEmpty()) return secondary
+            val out = LinkedHashMap<Long, EpgProgram>(primary.size + secondary.size)
+            for (p in primary) out.putIfAbsent(p.startMs, p)
+            for (p in secondary) out.putIfAbsent(p.startMs, p)
+            return out.values.sortedBy { it.startMs }
+        }
+
+        /**
+         * Resolves which programme index to display initially on the playback banner:
+         * currently airing programme, or the first upcoming programme during a gap.
+         * Returns null when every programme in [programs] ended before [nowMs].
+         */
+        internal fun resolveLiveOrUpcomingIndex(programs: List<EpgProgram>, nowMs: Long): Int? {
+            if (programs.isEmpty()) return null
+            val airing = programs.indexOfFirst { nowMs in it.startMs until it.stopMs }
+            if (airing >= 0) return airing
+            val upcoming = programs.indexOfFirst { it.startMs > nowMs }
+            return if (upcoming >= 0) upcoming else null
         }
 
         internal fun istDay(ms: Long): Long = Math.floorDiv(ms + IST_OFFSET_MS, DAY_MS)

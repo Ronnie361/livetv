@@ -2,6 +2,8 @@ package `is`.live.tv
 
 import `is`.live.tv.data.jio.ChannelCatalogMerger
 import `is`.live.tv.data.jio.CustomPlaylistRepository
+import `is`.live.tv.data.jio.EpgProgram
+import `is`.live.tv.data.jio.EpgRepository
 import `is`.live.tv.data.jio.JioApiClient
 import `is`.live.tv.data.jio.JioChannel
 import `is`.live.tv.data.jio.PublicIptvRepository
@@ -329,6 +331,123 @@ class StreamRecorderAndCacheTest {
             assertFalse(cacheFile.exists())
         } finally {
             XiaomiTvPlusRepository.clearEpgCache(dir)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun epgRepositoryResolveLiveOrUpcomingIndexNeverReturnsExpiredYesterdayShow() {
+        val dec26_2330 = 1798308000_000L // 2026-12-26 23:30 IST
+        val dec26_2359 = 1798309799_000L // 2026-12-26 23:59:59 IST
+        val dec27_0011 = 1798310460_000L // 2026-12-27 00:11 IST
+        val dec27_0030 = 1798311600_000L // 2026-12-27 00:30 IST
+        val dec27_0100 = 1798313400_000L // 2026-12-27 01:00 IST
+
+        val expiredOnly = listOf(EpgProgram("Hastinapur Ke Veer", "", dec26_2330, dec26_2359))
+        assertNull(EpgRepository.resolveLiveOrUpcomingIndex(expiredOnly, dec27_0011))
+        val expiredTriple = EpgRepository.pickTriple(expiredOnly, dec27_0011, true)
+        assertNull(expiredTriple.current)
+        assertNull(expiredTriple.next)
+        assertEquals("Hastinapur Ke Veer", expiredTriple.previous?.title)
+
+        val upcomingOnly = listOf(EpgProgram("Late Night Show", "", dec27_0030, dec27_0100))
+        assertEquals(0, EpgRepository.resolveLiveOrUpcomingIndex(upcomingOnly, dec27_0011))
+    }
+
+    @Test
+    fun epgRepositoryDetectsStaleMidnightDiskCacheAndHandlesJioOffsetShift() {
+        val dir = createTempDirectory("epg_midnight_shift").toFile()
+        try {
+            val dec26_2013 = 1798296180_000L // 2026-12-26 20:13 IST
+            val dec26_2330 = 1798308000_000L // 2026-12-26 23:30 IST
+            val dec26_2359 = 1798309799_000L // 2026-12-26 23:59:59 IST
+            val dec27_0000 = 1798309800_000L // 2026-12-27 00:00 IST
+            val dec27_0011 = 1798310460_000L // 2026-12-27 00:11 IST
+            val dec27_0030 = 1798311600_000L // 2026-12-27 00:30 IST
+            val dec27_0100 = 1798313400_000L // 2026-12-27 01:00 IST
+            val dec27_1200 = 1798353000_000L // 2026-12-27 12:00 IST
+            val dec27_1300 = 1798356600_000L // 2026-12-27 13:00 IST
+            val dec28_1200 = 1798439400_000L // 2026-12-28 12:00 IST
+            val dec28_1300 = 1798443000_000L // 2026-12-28 13:00 IST
+
+            // Simulate expired Dec 26 disk cache written 41 minutes ago (< 3h TTL, yet all programmes ended at 23:59)
+            val diskDir = File(dir, "epg_native_cache_v1").apply { mkdirs() }
+            val diskFile = File(diskDir, "471.json")
+            diskFile.writeText("""[{"t":"Hastinapur Ke Veer","s":$dec26_2330,"e":$dec26_2359}]""")
+            diskFile.setLastModified(dec26_2330)
+
+            // Server still shifts offset=0 -> Dec 26 and offset=1 -> Dec 27 shortly after midnight
+            val repo = EpgRepository(dir) { _, offset, _ ->
+                when (offset) {
+                    0 -> listOf(EpgProgram("Hastinapur Ke Veer", "", dec26_2330, dec26_2359))
+                    1 -> listOf(
+                        EpgProgram("Taarak Mehta Now", "", dec27_0000, dec27_0030),
+                        EpgProgram("Taarak Mehta Next", "", dec27_0030, dec27_0100),
+                        EpgProgram("Midday Show", "", dec27_1200, dec27_1300)
+                    )
+                    2 -> listOf(EpgProgram("Dec 28 Show", "", dec28_1200, dec28_1300))
+                    else -> emptyList()
+                }
+            }
+
+            // Calling getCachedPrograms first must NOT poison nativeCache with nowMs
+            val cachedPreview = repo.getCachedPrograms("471", "Sony SAB HD", nowMs = dec27_0011)
+            assertEquals("Hastinapur Ke Veer", cachedPreview.first().title)
+
+            val triple = repo.getProgramsForChannel("471", "Sony SAB HD", preferNativeJio = true, nowMs = dec27_0011)
+            assertEquals("Taarak Mehta Now", triple.current?.title)
+            assertEquals("Taarak Mehta Next", triple.next?.title)
+            assertEquals("Hastinapur Ke Veer", triple.previous?.title)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun epgRepositoryEveningFetchProactivelyLoadsTomorrowForSeamlessMidnightCrossing() {
+        val dir = createTempDirectory("epg_evening_lookahead").toFile()
+        try {
+            val dec25_1200 = 1798180200_000L
+            val dec25_1300 = 1798183800_000L
+            val dec26_1200 = 1798266600_000L
+            val dec26_2130 = 1798300800_000L // 21:30 IST (< 6h from midnight, within 3h TTL of 00:11)
+            val dec26_2330 = 1798308000_000L
+            val dec26_2359 = 1798309799_000L
+            val dec27_0000 = 1798309800_000L
+            val dec27_0011 = 1798310460_000L
+            val dec27_0030 = 1798311600_000L
+            val dec27_0100 = 1798313400_000L
+            val dec27_1200 = 1798353000_000L
+
+            var networkCalls = 0
+            val repo = EpgRepository(dir) { _, offset, _ ->
+                networkCalls++
+                when (offset) {
+                    -1 -> listOf(EpgProgram("Dec 25 Show", "", dec25_1200, dec25_1300))
+                    0 -> listOf(
+                        EpgProgram("Day Show", "", dec26_1200, dec26_2330),
+                        EpgProgram("Hastinapur Ke Veer", "", dec26_2330, dec26_2359)
+                    )
+                    1 -> listOf(
+                        EpgProgram("Dec 27 First", "", dec27_0000, dec27_0030),
+                        EpgProgram("Dec 27 Second", "", dec27_0030, dec27_0100),
+                        EpgProgram("Dec 27 Midday", "", dec27_1200, dec27_1200 + 3600_000L)
+                    )
+                    else -> emptyList()
+                }
+            }
+
+            // Evening fetch at 21:30 proactively includes offset=1 (Dec 27)
+            val evening = repo.getProgramsForChannel("471", "Sony SAB HD", true, nowMs = dec26_2130)
+            assertEquals("Day Show", evening.current?.title)
+            val callsAfterEvening = networkCalls
+
+            // Crossing midnight within 3h TTL still serves Dec 27 Current + Next with 0 extra network calls
+            val afterMidnight = repo.getProgramsForChannel("471", "Sony SAB HD", true, nowMs = dec27_0011)
+            assertEquals(callsAfterEvening, networkCalls)
+            assertEquals("Dec 27 First", afterMidnight.current?.title)
+            assertEquals("Dec 27 Second", afterMidnight.next?.title)
+        } finally {
             dir.deleteRecursively()
         }
     }

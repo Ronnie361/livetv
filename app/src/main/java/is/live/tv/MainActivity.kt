@@ -59,6 +59,7 @@ import `is`.live.tv.data.jio.EpgSlotTriple
 import `is`.live.tv.data.jio.FastM3uSourceRepository
 import `is`.live.tv.data.jio.JioApiClient
 import `is`.live.tv.data.jio.JioChannel
+import `is`.live.tv.data.jio.JioClock
 import `is`.live.tv.data.jio.JioTokenRefreshScheduler
 import `is`.live.tv.data.jio.PublicIptvRepository
 import `is`.live.tv.data.jio.SamsungTvPlusRepository
@@ -335,11 +336,43 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     private val clockTickRunnable = object : Runnable {
         override fun run() {
-            val nowText = clockFormat.format(Date())
+            val nowMs = JioClock.nowMs()
+            val nowText = clockFormat.format(Date(nowMs))
             channelListClock.text = nowText
             bannerClock.text = nowText
             if (uiState == UiState.CHANNEL_LIST && !isPhonePortrait()) {
-                updateEpgNowLine()
+                if (nowMs >= epgGridAdapter.getWindowEndMs()) {
+                    val idx = activeZapList.indexOfFirst { it.normalizedName == currentChannel?.normalizedName }
+                        .coerceAtLeast(0)
+                    epgGridAdapter.submit(
+                        newChannels = activeZapList,
+                        playingName = currentChannel?.normalizedName,
+                        winStartMs = EpgGridAdapter.defaultWindowStart(nowMs),
+                        initialRow = idx
+                    )
+                    renderEpgTimeRuler()
+                } else {
+                    updateEpgNowLine()
+                }
+            }
+            val cur = currentChannel
+            if (uiState == UiState.BANNER && cur != null && activeCatchupRequest == null) {
+                if (channelEpgPrograms.isNotEmpty() && selectedEpgIndex in channelEpgPrograms.indices) {
+                    val shown = channelEpgPrograms[selectedEpgIndex]
+                    if (shown.stopMs <= nowMs) {
+                        val nextIdx = EpgRepository.resolveLiveOrUpcomingIndex(channelEpgPrograms, nowMs)
+                        if (nextIdx != null && nextIdx > selectedEpgIndex) {
+                            selectedEpgIndex = nextIdx
+                            renderEpgSlots()
+                        } else if (nextIdx == null) {
+                            selectedEpgIndex = -1
+                            renderEpgSlots()
+                        }
+                    }
+                }
+                if (!EpgRepository.hasActiveOrUpcomingCoverage(channelEpgPrograms, nowMs, minFutureMarginMs = 30L * 60_000L)) {
+                    fetchEpgForChannel(cur)
+                }
             }
             mainHandler.postDelayed(this, 30_000L)
         }
@@ -1279,7 +1312,12 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
             when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_UP -> {
-                    if (channelEpgPrograms.isNotEmpty() && selectedEpgIndex > 0) {
+                    if (channelEpgPrograms.isNotEmpty() && selectedEpgIndex < 0) {
+                        selectedEpgIndex = channelEpgPrograms.lastIndex
+                        renderEpgSlots()
+                        resetBannerAutoHide()
+                        true
+                    } else if (channelEpgPrograms.isNotEmpty() && selectedEpgIndex > 0) {
                         selectedEpgIndex--
                         renderEpgSlots()
                         resetBannerAutoHide()
@@ -1296,7 +1334,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     }
                 }
                 KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    if (channelEpgPrograms.isNotEmpty() && selectedEpgIndex < channelEpgPrograms.lastIndex) {
+                    if (channelEpgPrograms.isNotEmpty() && selectedEpgIndex in 0 until channelEpgPrograms.lastIndex) {
                         selectedEpgIndex++
                         renderEpgSlots()
                     }
@@ -2445,7 +2483,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     }
 
     private fun requestEpgForGrid(ch: Channel) {
-        val now = System.currentTimeMillis()
+        val now = JioClock.nowMs()
         if ((now - epgGridAttemptedResetMs) > 10L * 60_000L) {
             epgGridAttemptedKeys.clear()
             epgGridAttemptedResetMs = now
@@ -2453,7 +2491,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val jioId = ch.jioChannelId.ifBlank {
             ch.sources.firstOrNull { it.jioChannelId.isNotBlank() }?.jioChannelId.orEmpty()
         }
-        val attemptKey = "${ch.normalizedName}|$jioId"
+        val attemptKey = "${ch.normalizedName}|$jioId|${EpgRepository.istDay(now)}"
         if (!epgGridAttemptedKeys.add(attemptKey)) return
         val preferNative = jioId.isNotBlank() && jioId.all { it.isDigit() }
         gridEpgExecutor.execute {
@@ -2517,7 +2555,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     private fun renderEpgTimeRuler() {
         val winStart = epgGridAdapter.getWindowStartMs()
-        val nowMs = System.currentTimeMillis()
+        val nowMs = JioClock.nowMs()
         val dayMs = 24L * 60L * 60L * 1000L
         val todayIdx = (nowMs + java.util.TimeZone.getDefault().getOffset(nowMs)) / dayMs
         val winDayIdx = (winStart + java.util.TimeZone.getDefault().getOffset(winStart)) / dayMs
@@ -2560,7 +2598,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private fun updateEpgNowLine() {
         val winStart = epgGridAdapter.getWindowStartMs()
         val winEnd = epgGridAdapter.getWindowEndMs()
-        val nowMs = System.currentTimeMillis()
+        val nowMs = JioClock.nowMs()
         if (nowMs !in winStart..winEnd) {
             epgNowLine.visibility = View.GONE
             return
@@ -2606,46 +2644,58 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         )
     }
 
+    private fun syncBannerEpgSelectionToNow(nowMs: Long = JioClock.nowMs()) {
+        if (channelEpgPrograms.isEmpty()) return
+        val liveIdx = EpgRepository.resolveLiveOrUpcomingIndex(channelEpgPrograms, nowMs)
+        selectedEpgIndex = liveIdx ?: -1
+    }
+
     private fun fetchEpgForChannel(channel: Channel) {
         val jioId = channel.jioChannelId.ifBlank {
             channel.sources.firstOrNull { it.jioChannelId.isNotBlank() }?.jioChannelId.orEmpty()
         }
         val key = "${channel.normalizedName}|$jioId"
-        if (currentEpgChannelKey == key && channelEpgPrograms.isNotEmpty()) return
+        val nowMs = JioClock.nowMs()
+        val hasUpcomingMargin = EpgRepository.hasActiveOrUpcomingCoverage(
+            channelEpgPrograms,
+            nowMs,
+            minFutureMarginMs = 30L * 60_000L
+        )
+        if (currentEpgChannelKey == key && channelEpgPrograms.isNotEmpty() && hasUpcomingMargin) {
+            syncBannerEpgSelectionToNow(nowMs)
+            renderEpgSlots()
+            return
+        }
         currentEpgChannelKey = key
 
-        // 1. Show cached in-memory / disk / XMLTV guide immediately (0ms on channel switch)
-        val cached = epgRepository.getCachedPrograms(jioId, channel.name)
-        if (cached.isNotEmpty()) {
-            val nowMs = System.currentTimeMillis()
-            val curIdx = cached.indexOfFirst { nowMs in it.startMs until it.stopMs }
-                .takeIf { it >= 0 }
-                ?: cached.indexOfFirst { it.startMs > nowMs }.takeIf { it >= 0 }
-                ?: cached.lastIndex.coerceAtLeast(0)
+        // 1. Show cached in-memory / disk / XMLTV guide immediately only if it still covers now/future;
+        //    never display stale yesterday programmes as currently airing.
+        val cached = epgRepository.getCachedPrograms(jioId, channel.name, nowMs)
+        val cachedIdx = EpgRepository.resolveLiveOrUpcomingIndex(cached, nowMs)
+        if (cachedIdx != null) {
             channelEpgPrograms = cached
-            selectedEpgIndex = curIdx
+            selectedEpgIndex = cachedIdx
             renderEpgSlots()
         }
 
-        // 2. Refresh on dedicated high-priority executor (never blocked by Timeline EPG Grid fetches)
-        val preferNative = settings.jioTvEnabled && jioId.isNotBlank() && jioId.all { it.isDigit() }
+        // 2. Refresh on dedicated high-priority executor (JioTV native EPG endpoint works without Jio login too)
+        val preferNative = jioId.isNotBlank() && jioId.all { it.isDigit() }
         bannerEpgExecutor.execute {
+            val fetchNowMs = JioClock.nowMs()
             val (programs, fromNative) = epgRepository.getDayProgramsForChannel(
                 jioChannelId = jioId,
                 channelName = channel.name,
-                preferNativeJio = preferNative
+                preferNativeJio = preferNative,
+                nowMs = fetchNowMs
             )
             if (programs.isEmpty()) return@execute
-            val nowMs = System.currentTimeMillis()
-            val curIdx = programs.indexOfFirst { nowMs in it.startMs until it.stopMs }
-                .takeIf { it >= 0 }
-                ?: programs.indexOfFirst { it.startMs > nowMs }.takeIf { it >= 0 }
-                ?: programs.lastIndex.coerceAtLeast(0)
+            val applyNowMs = JioClock.nowMs()
+            val curIdx = EpgRepository.resolveLiveOrUpcomingIndex(programs, applyNowMs)
             mainHandler.post {
                 if (currentChannel?.normalizedName == channel.normalizedName) {
                     channelEpgPrograms = programs
                     channelEpgFromNative = fromNative
-                    selectedEpgIndex = curIdx
+                    selectedEpgIndex = curIdx ?: -1
                     renderEpgSlots()
                 }
             }
@@ -2695,11 +2745,11 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     sb.appendLine("Jio Channel ID: $jioId")
             }
         }
-        val nowMs = System.currentTimeMillis()
+        val nowMs = JioClock.nowMs()
         val epgProgs = if (currentChannel?.normalizedName == ch.normalizedName && channelEpgPrograms.isNotEmpty()) {
             channelEpgPrograms
         } else {
-            epgRepository.getCachedPrograms(jioId, ch.name)
+            epgRepository.getCachedPrograms(jioId, ch.name, nowMs)
         }
         val curProg = epgProgs.firstOrNull { nowMs in it.startMs until it.stopMs }
         val nxtProg = epgProgs.firstOrNull { it.startMs > nowMs }
@@ -3064,18 +3114,19 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         epgSlot1Time.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
 
         val list = channelEpgPrograms
-        if (list.isEmpty()) {
+        if (list.isEmpty() || selectedEpgIndex !in list.indices) {
             val catchup = activeCatchupRequest
             epgSlot0Title.text = catchup?.title ?: "No programme info"
-            epgSlot0Time.text = if (catchup != null) {
-                "${epgTimeFormat.format(Date(catchup.startMs))} - ${epgTimeFormat.format(Date(catchup.stopMs))}"
-            } else ""
+            epgSlot0Time.text = when {
+                catchup != null -> "${epgTimeFormat.format(Date(catchup.startMs))} - ${epgTimeFormat.format(Date(catchup.stopMs))}"
+                list.isNotEmpty() && currentChannel?.isCatchup == true -> "Press Up for catch-up replay"
+                else -> ""
+            }
             epgSlot1.visibility = View.INVISIBLE
             return
         }
 
-        val idx = selectedEpgIndex.coerceIn(0, list.lastIndex)
-        selectedEpgIndex = idx
+        val idx = selectedEpgIndex
         bindEpgSlot(list[idx], epgSlot0Title, epgSlot0Time)
 
         val next = list.getOrNull(idx + 1)
@@ -3319,7 +3370,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     epgGridAdapter.submit(
                         newChannels = activeZapList,
                         playingName = currentChannel?.normalizedName,
-                        winStartMs = EpgGridAdapter.defaultWindowStart(System.currentTimeMillis()),
+                        winStartMs = EpgGridAdapter.defaultWindowStart(JioClock.nowMs()),
                         initialRow = idx
                     )
                     renderEpgTimeRuler()
@@ -3333,6 +3384,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             }
             UiState.BANNER -> {
                 applyBannerButtonsVisibility()
+                if (prev != UiState.BANNER && activeCatchupRequest == null) {
+                    syncBannerEpgSelectionToNow(JioClock.nowMs())
+                }
                 updateBannerLabels()
                 currentChannel?.let { fetchEpgForChannel(it) }
                 resetBannerAutoHide()

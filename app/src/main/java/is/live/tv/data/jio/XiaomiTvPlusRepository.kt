@@ -130,7 +130,10 @@ object XiaomiTvPlusRepository {
         val id = rawChannelId.removePrefix(EPG_PREFIX).trim()
         if (id.isEmpty() || !id.all { it.isDigit() }) return emptyList()
         val cached = epgCache[id]
-        if (cached != null && (nowMs - cached.first) in 0L until EPG_TTL_MS) {
+        if (cached != null &&
+            (nowMs - cached.first) in 0L until EPG_TTL_MS &&
+            EpgRepository.hasActiveOrUpcomingCoverage(cached.second, nowMs, minFutureMarginMs = 20L * 60_000L)
+        ) {
             return cached.second
         }
         val fetched = fetchEpgBatch(listOf(id), region, nowMs)
