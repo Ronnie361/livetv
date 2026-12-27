@@ -196,9 +196,13 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private lateinit var btnBannerPip: ImageView
     private lateinit var btnBannerLive: TextView
     private lateinit var btnBannerFav: ImageView
+    private lateinit var btnBannerStats: ImageView
     private lateinit var btnBannerRecord: ImageView
     private lateinit var btnBannerInfo: ImageView
     private lateinit var btnBannerSources: ImageView
+    private lateinit var streamStatsOverlay: View
+    private lateinit var streamStatsTitle: TextView
+    private lateinit var streamStatsBody: TextView
     private lateinit var catchupSeekRow: View
     private lateinit var catchupElapsedText: TextView
     private lateinit var catchupSeekBar: SeekBar
@@ -263,7 +267,17 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private var selectedCategory: String? = null
     private var cameFromLanguagePicker: Boolean = false
     private var isSearchMode: Boolean = false
+    private var isStreamStatsVisible: Boolean = false
+    private var isOrientationLockedLandscape: Boolean = false
     private var pendingShowKeyboardRunnable: Runnable? = null
+
+    private val updateStreamStatsRunnable = object : Runnable {
+        override fun run() {
+            if (!isStreamStatsVisible || isFinishing || isDestroyed) return
+            renderStreamStatsOverlay()
+            mainHandler.postDelayed(this, 1_000L)
+        }
+    }
 
     private var uiState: UiState = UiState.TV_GUIDE
     private var lastBannerFocusedViewId: Int = R.id.btnBannerGuide
@@ -383,7 +397,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         requestedOrientation = if (isTvDevice) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
-            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         }
         setContentView(R.layout.activity_main)
 
@@ -459,6 +473,10 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     override fun onResume() {
         super.onResume()
         window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (isStreamStatsVisible) {
+            mainHandler.removeCallbacks(updateStreamStatsRunnable)
+            mainHandler.post(updateStreamStatsRunnable)
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -476,6 +494,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         mainHandler.removeCallbacks(hideBannerRunnable)
         mainHandler.removeCallbacks(hideTvGuideRunnable)
         mainHandler.removeCallbacks(commitDigitsRunnable)
+        mainHandler.removeCallbacks(updateStreamStatsRunnable)
         playerManager.stopForBackground()
     }
 
@@ -540,9 +559,13 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         btnBannerPip = findViewById(R.id.btnBannerPip)
         btnBannerLive = findViewById(R.id.btnBannerLive)
         btnBannerFav = findViewById(R.id.btnBannerFav)
+        btnBannerStats = findViewById(R.id.btnBannerStats)
         btnBannerRecord = findViewById(R.id.btnBannerRecord)
         btnBannerInfo = findViewById(R.id.btnBannerInfo)
         btnBannerSources = findViewById(R.id.btnBannerSources)
+        streamStatsOverlay = findViewById(R.id.streamStatsOverlay)
+        streamStatsTitle = findViewById(R.id.streamStatsTitle)
+        streamStatsBody = findViewById(R.id.streamStatsBody)
         catchupSeekRow = findViewById(R.id.catchupSeekRow)
         catchupElapsedText = findViewById(R.id.catchupElapsedText)
         catchupSeekBar = findViewById(R.id.catchupSeekBar)
@@ -737,6 +760,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         channelListBackIcon.setOnClickListener { @Suppress("DEPRECATION") onBackPressed() }
         portraitBackIcon.setOnClickListener { @Suppress("DEPRECATION") onBackPressed() }
         btnPortraitFullscreen.setOnClickListener {
+            isOrientationLockedLandscape = true
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             setUiState(UiState.FULLSCREEN)
         }
@@ -753,6 +777,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             "captions" to btnBannerCaptions,
             "numpad" to btnBannerNumPad,
             "fav" to btnBannerFav,
+            "stats" to btnBannerStats,
             "record" to btnBannerRecord,
             "info" to btnBannerInfo,
             "source" to btnBannerSources,
@@ -800,7 +825,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     private fun portraitVideoHeightPx(): Int {
         val w = if (rootContainer.width > 0) rootContainer.width else resources.displayMetrics.widthPixels
-        return (w * 9f / 16f).roundToInt().coerceAtLeast(180)
+        val h = if (rootContainer.height > 0) rootContainer.height else resources.displayMetrics.heightPixels
+        val maxH = (h * 0.48f).roundToInt().coerceAtLeast(180)
+        return (w * 9f / 16f).roundToInt().coerceIn(180, maxH)
     }
 
     private fun applyResponsiveLayout() {
@@ -837,18 +864,56 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             }
         }
 
-        // Make Settings / Setup / Donate responsive on narrow portrait screens
+        // Scale bottom EPG timeline overlay on shorter phone landscape screens
+        if (!portrait) {
+            val shortLandscape = rootH < (480f * d)
+            val clLp = channelListContainer.layoutParams
+            val desiredClH = if (shortLandscape) (rootH * 0.72f).roundToInt().coerceAtLeast((220f * d).roundToInt()) else (332f * d).roundToInt()
+            if (clLp.height != desiredClH) {
+                clLp.height = desiredClH
+                channelListContainer.layoutParams = clLp
+            }
+            val clPadTop = ((if (shortLandscape) 16f else 56f) * d).roundToInt()
+            val clPadH = ((if (shortLandscape) 18f else 32f) * d).roundToInt()
+            val clPadBottom = ((if (shortLandscape) 10f else 18f) * d).roundToInt()
+            if (channelListContainer.paddingTop != clPadTop || channelListContainer.paddingStart != clPadH) {
+                channelListContainer.setPaddingRelative(clPadH, clPadTop, clPadH, clPadBottom)
+            }
+        }
+
+        // Keep Stream Stats HUD compact in portrait mode
+        (streamStatsOverlay.layoutParams as? FrameLayout.LayoutParams)?.let { sLp ->
+            val mStart = ((if (portrait) 10f else 28f) * d).roundToInt()
+            val mTop = ((if (portrait) 10f else 24f) * d).roundToInt()
+            if (sLp.marginStart != mStart || sLp.topMargin != mTop) {
+                sLp.marginStart = mStart
+                sLp.topMargin = mTop
+                streamStatsOverlay.layoutParams = sLp
+            }
+        }
+        streamStatsBody.textSize = if (portrait) 10.5f else 12f
+
+        // Make Settings / Setup / Donate responsive on narrow portrait and phone landscape screens
         val narrow = dm.widthPixels < (600f * d)
+        val compactLandscape = !narrow && rootH < (500f * d)
         findViewById<LinearLayout>(R.id.settingsInclude)?.let { root ->
             val targetOrientation = if (narrow) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             if (root.orientation != targetOrientation) root.orientation = targetOrientation
-            val pad = ((if (narrow) 18f else 36f) * d).roundToInt()
+            val pad = ((when {
+                narrow -> 18f
+                compactLandscape -> 20f
+                else -> 36f
+            }) * d).roundToInt()
             if (root.paddingLeft != pad || root.paddingTop != pad) {
                 root.setPadding(pad, pad, pad, pad)
             }
             findViewById<View>(R.id.settingsListColumn)?.let { col ->
                 val lp = col.layoutParams as LinearLayout.LayoutParams
-                val targetW = if (narrow) LinearLayout.LayoutParams.MATCH_PARENT else (520f * d).roundToInt()
+                val targetW = if (narrow) {
+                    LinearLayout.LayoutParams.MATCH_PARENT
+                } else {
+                    (dm.widthPixels * 0.48f).roundToInt().coerceAtMost((520f * d).roundToInt())
+                }
                 val targetH = if (narrow) 0 else LinearLayout.LayoutParams.MATCH_PARENT
                 val targetWeight = if (narrow) 1f else 0f
                 if (lp.width != targetW || lp.height != targetH || lp.weight != targetWeight) {
@@ -862,8 +927,16 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 val lp = card.layoutParams as LinearLayout.LayoutParams
                 val targetW = if (narrow) LinearLayout.LayoutParams.MATCH_PARENT else 0
                 val targetWeight = if (narrow) 0f else 1f
-                val targetStart = if (narrow) 0 else (36f * d).roundToInt()
-                val targetTop = if (narrow) (12f * d).roundToInt() else (62f * d).roundToInt()
+                val targetStart = when {
+                    narrow -> 0
+                    compactLandscape -> (18f * d).roundToInt()
+                    else -> (36f * d).roundToInt()
+                }
+                val targetTop = when {
+                    narrow -> (12f * d).roundToInt()
+                    compactLandscape -> (24f * d).roundToInt()
+                    else -> (62f * d).roundToInt()
+                }
                 if (lp.width != targetW || lp.weight != targetWeight ||
                     lp.marginStart != targetStart || lp.topMargin != targetTop
                 ) {
@@ -1107,7 +1180,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
         listOf(
             btnBannerGuide, btnBannerAudio, btnBannerCaptions, btnBannerNumPad,
-            btnBannerFav, btnBannerRecord, btnBannerInfo, btnBannerSources,
+            btnBannerFav, btnBannerStats, btnBannerRecord, btnBannerInfo, btnBannerSources,
             btnBannerQuality, btnBannerPip,
             btnBannerPrevChannel, btnBannerNextChannel, btnPortraitFullscreen
         ).forEach { btn ->
@@ -1115,7 +1188,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         }
         listOf(
             btnBannerGuideIcon, btnBannerAudio, btnBannerCaptions, btnBannerNumPad,
-            btnBannerInfo, btnBannerSources,
+            btnBannerStats, btnBannerInfo, btnBannerSources,
             btnBannerQuality, btnBannerPip,
             btnBannerPrevChannel, btnBannerNextChannel, btnPortraitFullscreen
         ).forEach { icon ->
@@ -1179,7 +1252,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val bannerButtons: List<View> = listOf(
             btnBannerPrevChannel, btnBannerNextChannel,
             btnBannerGuide, btnBannerQuality, btnBannerAudio, btnBannerCaptions,
-            btnBannerNumPad, btnBannerPip, btnBannerLive, btnBannerFav, btnBannerRecord,
+            btnBannerNumPad, btnBannerPip, btnBannerLive, btnBannerFav, btnBannerStats, btnBannerRecord,
             btnBannerInfo, btnBannerSources,
             catchupSeekBar,
             epgFocusHost
@@ -1279,6 +1352,11 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         btnBannerPip.setOnClickListener {
             lastBannerFocusedViewId = it.id
             enterPipMode()
+        }
+        btnBannerStats.setOnClickListener {
+            lastBannerFocusedViewId = it.id
+            toggleStreamStatsOverlay()
+            resetBannerAutoHide()
         }
         btnBannerRecord.setOnClickListener {
             lastBannerFocusedViewId = it.id
@@ -3577,6 +3655,27 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         updateVideoSurfaceAndBlur()
     }
 
+    private fun toggleStreamStatsOverlay() {
+        isStreamStatsVisible = !isStreamStatsVisible
+        mainHandler.removeCallbacks(updateStreamStatsRunnable)
+        if (isStreamStatsVisible) {
+            renderStreamStatsOverlay()
+            mainHandler.postDelayed(updateStreamStatsRunnable, 1_000L)
+            showToast("Stream Stats: On")
+        } else {
+            streamStatsOverlay.visibility = View.GONE
+            showToast("Stream Stats: Off")
+        }
+        refreshPortraitOrOverlayVisibility()
+    }
+
+    private fun renderStreamStatsOverlay() {
+        val stats = playerManager.getStreamStats()
+        val chLabel = stats.channelName.ifBlank { currentChannel?.name.orEmpty() }
+        streamStatsTitle.text = if (chLabel.isNotBlank()) "STREAM STATS · $chLabel" else "STREAM STATS"
+        streamStatsBody.text = stats.formatSummaryLines().joinToString("\n")
+    }
+
     private fun refreshPortraitOrOverlayVisibility() {
         val portrait = isPhonePortrait()
         val isModal = uiState == UiState.SETTINGS || uiState == UiState.DONATE ||
@@ -3589,9 +3688,26 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             trackPickerContainer.visibility = View.GONE
             portraitBrowserContainer.visibility = if (isModal) View.GONE else View.VISIBLE
             btnPortraitFullscreen.visibility = if (isModal) View.GONE else View.VISIBLE
-            if (uiState == UiState.FULLSCREEN || uiState == UiState.BANNER) {
-                portraitRecyclerView.adapter = menuAdapter
-                renderTvGuideMenu()
+            when (uiState) {
+                UiState.CHANNEL_LIST -> {
+                    if (portraitRecyclerView.adapter !== channelAdapter) {
+                        portraitRecyclerView.adapter = channelAdapter
+                    }
+                    channelAdapter.submit(activeZapList, currentChannel?.normalizedName, settings.favourites)
+                }
+                UiState.LANGUAGE_PICKER -> {
+                    if (portraitRecyclerView.adapter !== menuAdapter) {
+                        portraitRecyclerView.adapter = menuAdapter
+                    }
+                    renderLanguageMenu(selectedCategory)
+                }
+                UiState.FULLSCREEN, UiState.BANNER, UiState.TV_GUIDE -> {
+                    if (portraitRecyclerView.adapter !== menuAdapter) {
+                        portraitRecyclerView.adapter = menuAdapter
+                    }
+                    if (!isSearchMode) renderTvGuideMenu()
+                }
+                else -> Unit
             }
         } else {
             portraitBrowserContainer.visibility = View.GONE
@@ -3604,7 +3720,20 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 if (uiState == UiState.BANNER) View.VISIBLE else View.GONE
             trackPickerContainer.visibility =
                 if (uiState == UiState.TRACK_PICKER) View.VISIBLE else View.GONE
+            if (uiState == UiState.CHANNEL_LIST && activeZapList.isNotEmpty()) {
+                val curRow = epgGridAdapter.getSelectedRow().coerceIn(0, (activeZapList.size - 1).coerceAtLeast(0))
+                epgGridAdapter.submit(activeZapList, currentChannel?.normalizedName, epgGridAdapter.getWindowStartMs(), curRow)
+                renderEpgTimeRuler()
+            } else if (uiState == UiState.LANGUAGE_PICKER) {
+                renderLanguageMenu(selectedCategory)
+            } else if (uiState == UiState.TV_GUIDE && !isSearchMode) {
+                renderTvGuideMenu()
+            }
         }
+        val showStats = isStreamStatsVisible && !isModal &&
+            (portrait || (uiState != UiState.TV_GUIDE && uiState != UiState.LANGUAGE_PICKER))
+        streamStatsOverlay.visibility = if (showStats) View.VISIBLE else View.GONE
+        if (showStats) renderStreamStatsOverlay()
     }
 
     private fun updateVideoSurfaceAndBlur() {
@@ -3881,8 +4010,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 setUiState(UiState.FULLSCREEN)
             }
             UiState.FULLSCREEN -> {
-                if (!isTvDevice && !isPhonePortrait()) {
-                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                if (!isTvDevice && isOrientationLockedLandscape) {
+                    isOrientationLockedLandscape = false
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
                     setUiState(UiState.TV_GUIDE)
                     return
                 }

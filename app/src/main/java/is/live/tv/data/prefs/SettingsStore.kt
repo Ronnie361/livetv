@@ -589,18 +589,19 @@ class SettingsStore(context: Context) {
         private const val KEY_BANNER_BUTTON_ORDER = "banner_button_order"
         // TV Guide is always visible; LIVE appears ONLY during catch-up replay.
         // Captions, Record, Info, Switch Source, Quality, and PiP start unticked by default.
-        val DEFAULT_BANNER_BUTTONS = setOf("audio", "numpad", "fav")
+        val DEFAULT_BANNER_BUTTONS = setOf("audio", "numpad", "fav", "stats")
         val ALL_LANGUAGES = listOf(
             "Hindi", "English", "Tamil", "Telugu", "Malayalam", "Kannada",
             "Bengali", "Marathi", "Gujarati", "Punjabi", "Odia",
             "Bhojpuri", "Assamese", "Urdu", "Japanese", "Korean", "Others"
         )
-        val DEFAULT_BANNER_BUTTON_ORDER = listOf("guide", "audio", "captions", "numpad", "fav", "record", "info", "source", "quality", "pip")
+        val DEFAULT_BANNER_BUTTON_ORDER = listOf("guide", "audio", "captions", "numpad", "fav", "stats", "record", "info", "source", "quality", "pip")
         val CUSTOMIZABLE_BANNER_BUTTONS = listOf(
             "audio" to "Audio Language",
             "captions" to "Captions / Subtitles (CC)",
             "numpad" to "Number Pad",
             "fav" to "Favourite",
+            "stats" to "Stream Stats",
             "record" to "Record",
             "info" to "Channel Info (i)",
             "source" to "Switch Source (src)",
@@ -613,6 +614,7 @@ class SettingsStore(context: Context) {
             "captions" to "Captions / Subtitles (CC)",
             "numpad" to "Number Pad",
             "fav" to "Favourite",
+            "stats" to "Stream Stats",
             "record" to "Record",
             "info" to "Channel Info (i)",
             "source" to "Switch Source (src)",

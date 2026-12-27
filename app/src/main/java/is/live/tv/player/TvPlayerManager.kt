@@ -63,6 +63,99 @@ data class AudioTrackOption(val groupIndex: Int, val trackIndex: Int, val label:
 data class SubtitleTrackOption(val groupIndex: Int, val trackIndex: Int, val label: String, val languageCode: String)
 data class ActiveStreamSnapshot(val channel: Channel, val candidate: PlaybackCandidate?)
 
+data class StreamStats(
+    val channelName: String,
+    val provider: String,
+    val streamType: String,
+    val isDrm: Boolean,
+    val width: Int,
+    val height: Int,
+    val frameRate: Float,
+    val videoBitrateBps: Int,
+    val videoCodec: String,
+    val audioBitrateBps: Int,
+    val audioCodec: String,
+    val audioChannels: Int,
+    val audioSampleRateHz: Int,
+    val audioLanguage: String,
+    val bandwidthEstimateBps: Long,
+    val bufferAheadMs: Long,
+    val liveOffsetMs: Long,
+    val droppedFrames: Int,
+    val playbackStateLabel: String
+) {
+    fun formatSummaryLines(): List<String> {
+        val resText = when {
+            width > 0 && height > 0 -> "${width}×${height}"
+            height > 0 -> "${height}p"
+            else -> "—"
+        }
+        val fpsText = if (frameRate > 0f) " @ ${formatFps(frameRate)} fps" else ""
+        val vCodecText = if (videoCodec.isNotBlank()) " ($videoCodec)" else ""
+        val vBitrateText = formatBitrate(videoBitrateBps.toLong())
+        val bwText = formatBitrate(bandwidthEstimateBps)
+
+        val audioParts = buildList {
+            if (audioBitrateBps > 0) add(formatBitrate(audioBitrateBps.toLong()))
+            if (audioCodec.isNotBlank()) add(audioCodec)
+            if (audioChannels > 0) add("${audioChannels}ch")
+            if (audioSampleRateHz > 0) add("${audioSampleRateHz / 1000} kHz")
+            if (audioLanguage.isNotBlank()) add(audioLanguage)
+        }
+        val audioText = if (audioParts.isEmpty()) "—" else audioParts.joinToString(" · ")
+
+        val bufferSec = String.format(java.util.Locale.US, "%.1fs", bufferAheadMs.coerceAtLeast(0L) / 1000.0)
+        val livePart = if (liveOffsetMs >= 0L) {
+            "  |  Live: -${String.format(java.util.Locale.US, "%.1fs", liveOffsetMs / 1000.0)}"
+        } else {
+            ""
+        }
+        val drmSuffix = if (isDrm) " · DRM" else ""
+        val sourceLine = listOf(provider, streamType).filter { it.isNotBlank() }.joinToString(" · ") + drmSuffix
+
+        return listOf(
+            "Source: ${sourceLine.ifBlank { "—" }}  [$playbackStateLabel]",
+            "Video: $resText$fpsText$vCodecText",
+            "Bitrate: $vBitrateText  |  Est. BW: $bwText",
+            "Audio: $audioText",
+            "Buffer: $bufferSec$livePart  |  Dropped: $droppedFrames"
+        )
+    }
+
+    companion object {
+        fun formatBitrate(bps: Long): String {
+            if (bps <= 0L) return "—"
+            return when {
+                bps >= 1_000_000L -> String.format(java.util.Locale.US, "%.2f Mbps", bps / 1_000_000.0)
+                bps >= 1_000L -> "${bps / 1_000L} kbps"
+                else -> "$bps bps"
+            }
+        }
+
+        fun formatFps(fps: Float): String {
+            val rounded = kotlin.math.round(fps * 10f) / 10f
+            return if (rounded == rounded.toInt().toFloat()) "${rounded.toInt()}" else String.format(java.util.Locale.US, "%.1f", rounded)
+        }
+
+        fun friendlyCodec(mimeType: String?, codecs: String?): String {
+            val raw = (codecs ?: "").lowercase()
+            val mime = (mimeType ?: "").lowercase()
+            return when {
+                "av01" in raw || "av01" in mime -> "AV1"
+                "hev1" in raw || "hvc1" in raw || "hevc" in mime -> "HEVC"
+                "avc1" in raw || "avc3" in raw || "avc" in mime -> "H.264"
+                "vp09" in raw || "vp9" in mime -> "VP9"
+                "mp4a" in raw || "mp4a" in mime || "aac" in mime -> "AAC"
+                "ec-3" in raw || "eac3" in mime -> "DD+"
+                "ac-3" in raw || "ac3" in mime -> "AC-3"
+                "opus" in raw || "opus" in mime -> "Opus"
+                mime.contains("/") -> mime.substringAfter("/").uppercase()
+                else -> ""
+            }
+        }
+    }
+}
+
 @OptIn(UnstableApi::class)
 class TvPlayerManager(
     private val context: Context,
@@ -664,6 +757,76 @@ class TvPlayerManager(
     fun getActiveStreamSnapshot(): ActiveStreamSnapshot? {
         val ch = activeChannel ?: return null
         return ActiveStreamSnapshot(ch, activeCandidate)
+    }
+
+    fun getStreamStats(): StreamStats {
+        val vf = player.videoFormat
+        val af = player.audioFormat
+        val vs = player.videoSize
+        val counters = player.videoDecoderCounters
+        val cand = activeCandidate
+        val ch = activeChannel
+
+        val width = if (vs.width > 0) vs.width else (vf?.width?.takeIf { it > 0 } ?: 0)
+        val height = if (vs.height > 0) vs.height else (vf?.height?.takeIf { it > 0 } ?: 0)
+        val fps = vf?.frameRate?.takeIf { it > 0f } ?: 0f
+
+        val vBitrate = when {
+            vf == null -> 0
+            vf.bitrate > 0 -> vf.bitrate
+            vf.peakBitrate > 0 -> vf.peakBitrate
+            vf.averageBitrate > 0 -> vf.averageBitrate
+            else -> 0
+        }
+        val aBitrate = when {
+            af == null -> 0
+            af.bitrate > 0 -> af.bitrate
+            af.peakBitrate > 0 -> af.peakBitrate
+            af.averageBitrate > 0 -> af.averageBitrate
+            else -> 0
+        }
+
+        val bufferAhead = player.totalBufferedDuration.takeIf { it >= 0L }
+            ?: (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
+        val liveOffset = player.currentLiveOffset.takeIf { it != C.TIME_UNSET && it >= 0L } ?: -1L
+        val bwEstimate = bandwidthMeter?.bitrateEstimate?.takeIf { it > 0L } ?: 0L
+
+        val streamType = when {
+            cand == null -> ""
+            cand.isDash -> "DASH"
+            cand.url.contains(".m3u8", ignoreCase = true) -> "HLS"
+            cand.url.contains(".mpd", ignoreCase = true) -> "DASH"
+            else -> "Stream"
+        }
+        val isDrm = cand != null && (cand.licenseUrl.isNotBlank() || cand.drmKeys.isNotEmpty() || cand.key.isNotBlank())
+        val stateLabel = when (player.playbackState) {
+            Player.STATE_BUFFERING -> "Buffering"
+            Player.STATE_READY -> if (player.isPlaying) "Playing" else "Paused"
+            Player.STATE_ENDED -> "Ended"
+            else -> "Idle"
+        }
+
+        return StreamStats(
+            channelName = ch?.name.orEmpty(),
+            provider = cand?.provider.orEmpty(),
+            streamType = streamType,
+            isDrm = isDrm,
+            width = width,
+            height = height,
+            frameRate = fps,
+            videoBitrateBps = vBitrate,
+            videoCodec = StreamStats.friendlyCodec(vf?.sampleMimeType, vf?.codecs),
+            audioBitrateBps = aBitrate,
+            audioCodec = StreamStats.friendlyCodec(af?.sampleMimeType, af?.codecs),
+            audioChannels = af?.channelCount?.takeIf { it > 0 } ?: 0,
+            audioSampleRateHz = af?.sampleRate?.takeIf { it > 0 } ?: 0,
+            audioLanguage = af?.language?.trim().orEmpty(),
+            bandwidthEstimateBps = bwEstimate,
+            bufferAheadMs = bufferAhead,
+            liveOffsetMs = liveOffset,
+            droppedFrames = counters?.droppedBufferCount ?: 0,
+            playbackStateLabel = stateLabel
+        )
     }
 
     fun getActiveJioToken(): String = latestHdneaToken.get()
