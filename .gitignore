@@ -13,3 +13,10 @@ _local/
 .DS_Store
 Thumbs.db
 .env
+
+# Linux port
+__pycache__/
+*.py[cod]
+linux/pkg/
+linux/src/
+linux/*.pkg.tar.*
