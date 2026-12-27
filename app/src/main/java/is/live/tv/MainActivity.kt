@@ -3350,13 +3350,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             setUiState(UiState.FULLSCREEN)
             return
         }
-        if (activeZapList.isNotEmpty()) {
-            channelListHeader.text = activeFilterLabel
-            channelAdapter.submit(activeZapList, currentChannel?.normalizedName, settings.favourites)
-            setUiState(UiState.CHANNEL_LIST)
-        } else {
-            setUiState(UiState.TV_GUIDE)
-        }
+        setUiState(UiState.TV_GUIDE)
     }
 
     private fun openQualityPicker() {
