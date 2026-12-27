@@ -2,7 +2,11 @@ package `is`.live.tv.ui.dialog
 
 import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
@@ -10,6 +14,7 @@ import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import `is`.live.tv.R
@@ -726,6 +731,12 @@ class SettingsOverlay(
                         "Accent Theme",
                         accentName,
                         "Highlight color applied across the channel banner, EPG timeline, TV Guide, NumPad, and Settings."
+                    ),
+                    SimplePillItem(
+                        "start_on_boot",
+                        "Start on Boot",
+                        if (settings.startOnBoot) "On" else "Off",
+                        "Automatically launch LiveTV and resume your last channel when your Android TV box powers on. On Android 10+, allow 'Display over other apps' if prompted."
                     )
                 )
             }
@@ -1358,6 +1369,31 @@ class SettingsOverlay(
                 renderPage(Page.DISPLAY, resetFocus = false)
             }
             item.id == "open_accent" -> navigateTo(Page.ACCENT_COLOR)
+            item.id == "start_on_boot" -> {
+                val enabled = !settings.startOnBoot
+                settings.startOnBoot = enabled
+                renderPage(Page.DISPLAY, resetFocus = false)
+                if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !Settings.canDrawOverlays(context)) {
+                    try {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:${context.packageName}")
+                        ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                        context.startActivity(intent)
+                        Toast.makeText(
+                            context,
+                            "Allow 'Display over other apps' so LiveTV can launch on boot",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } catch (_: Exception) {
+                        Toast.makeText(
+                            context,
+                            "Enabled! On Android 10+, allow 'Display over other apps' for LiveTV if boot launch is blocked.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
             item.id == "default_quality" -> {
                 val idx = QUALITY_STEPS.indexOf(settings.defaultQualityHeight)
                 settings.defaultQualityHeight = QUALITY_STEPS[(idx + 1) % QUALITY_STEPS.size]

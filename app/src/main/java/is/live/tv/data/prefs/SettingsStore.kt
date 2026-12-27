@@ -105,6 +105,10 @@ class SettingsStore(context: Context) {
             prefs.edit().putString(KEY_PREFERRED_LANGUAGES, arr.toString()).apply()
         }
 
+    var startOnBoot: Boolean
+        get() = prefs.getBoolean(KEY_START_ON_BOOT, false)
+        set(value) = prefs.edit().putBoolean(KEY_START_ON_BOOT, value).apply()
+
     var bannerTimeoutSeconds: Int
         get() = prefs.getInt(KEY_BANNER_TIMEOUT_SEC, 8)
         set(value) = prefs.edit().putInt(KEY_BANNER_TIMEOUT_SEC, value).apply()
@@ -650,6 +654,7 @@ class SettingsStore(context: Context) {
         private const val KEY_CACHED_CATEGORIES = "cached_categories"
         private const val KEY_SORT_BY_LANGUAGE = "sort_by_language"
         private const val KEY_PREFERRED_LANGUAGES = "preferred_languages"
+        private const val KEY_START_ON_BOOT = "start_on_boot"
         private const val KEY_VISIBLE_BANNER_BUTTONS = "visible_banner_buttons"
         private const val KEY_BANNER_BUTTON_ORDER = "banner_button_order"
         // TV Guide is always visible; LIVE appears ONLY during catch-up replay.
