@@ -1667,6 +1667,14 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private fun showSoftKeyboard(target: EditText, force: Boolean = true) {
         if (isFinishing || isDestroyed) return
         pendingShowKeyboardRunnable?.let { mainHandler.removeCallbacks(it) }
+        val useTvFocusTransition = !isPhonePortrait() && target === searchEditText && btnVoiceSearch.visibility == View.VISIBLE
+        if (useTvFocusTransition) {
+            // Hold focus on the adjacent mic button while the newly-VISIBLE search bar completes layout
+            // so searchEditText receives a genuine post-layout D-pad focus-gain (which Gboard TV requires).
+            btnVoiceSearch.requestFocus()
+        } else {
+            target.clearFocus()
+        }
         val triggerIme = Runnable {
             if (isFinishing || isDestroyed || !isSearchMode ||
                 !target.isAttachedToWindow || target.visibility != View.VISIBLE
@@ -1675,32 +1683,22 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             }
             target.isFocusable = true
             target.isFocusableInTouchMode = true
-            target.requestFocusFromTouch()
-            if (!target.hasFocus()) {
-                target.requestFocus()
-            }
+            target.requestFocus()
             target.setSelection(target.text?.length ?: 0)
-            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            if (imm != null) {
-                if (!imm.isActive(target)) {
-                    imm.restartInput(target)
+            target.post {
+                if (isFinishing || isDestroyed || !isSearchMode || !target.hasFocus()) return@post
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                if (imm != null) {
+                    if (!imm.isActive(target)) {
+                        imm.restartInput(target)
+                    }
+                    imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT)
                 }
-                @Suppress("DEPRECATION")
-                val flags = if (force) InputMethodManager.SHOW_FORCED else InputMethodManager.SHOW_IMPLICIT
-                val shown = imm.showSoftInput(target, flags)
-                if (!shown) {
-                    @Suppress("DEPRECATION")
-                    imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
-                }
+                WindowCompat.getInsetsController(window, target).show(WindowInsetsCompat.Type.ime())
             }
-            WindowCompat.getInsetsController(window, target).show(WindowInsetsCompat.Type.ime())
         }
         pendingShowKeyboardRunnable = triggerIme
-        target.requestFocusFromTouch()
-        // Wait until layout & focus settle after the search bar becomes VISIBLE,
-        // with a short retry for Android TV IMEs that drop the first showSoftInput during focus handoff.
-        target.post(triggerIme)
-        mainHandler.postDelayed(triggerIme, 200L)
+        mainHandler.postDelayed(triggerIme, if (useTvFocusTransition) 120L else 60L)
     }
 
     private fun hideSoftKeyboard() {
