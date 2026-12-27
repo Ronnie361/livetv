@@ -3,6 +3,8 @@ package `is`.live.tv
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import `is`.live.tv.data.prefs.SettingsStore
 
 class BootLaunchReceiver : BroadcastReceiver() {
@@ -15,21 +17,36 @@ class BootLaunchReceiver : BroadcastReceiver() {
         ) {
             return
         }
-        val settings = SettingsStore(context.applicationContext)
+        val appCtx = context.applicationContext
+        val settings = SettingsStore(appCtx)
         if (!settings.startOnBoot) return
 
-        val launchIntent = Intent(context.applicationContext, MainActivity::class.java).apply {
-            addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP
-            )
+        val pendingResult = goAsync()
+        val handler = Handler(Looper.getMainLooper())
+
+        fun tryLaunch() {
+            if (MainActivity.isInForeground) return
+            val launchIntent = Intent(appCtx, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                )
+            }
+            try {
+                appCtx.startActivity(launchIntent)
+            } catch (_: Exception) {
+                // Ignored if OS still blocks background activity launch.
+            }
         }
-        try {
-            context.applicationContext.startActivity(launchIntent)
-        } catch (_: Exception) {
-            // Ignored if OS blocks background activity launch before overlay permission is granted.
-        }
+
+        // Launch after a short delay and retry once so Android TV Home doesn't cover LiveTV during boot.
+        handler.postDelayed({ tryLaunch() }, 1_500L)
+        handler.postDelayed({
+            tryLaunch()
+            pendingResult.finish()
+        }, 4_500L)
     }
 
     companion object {

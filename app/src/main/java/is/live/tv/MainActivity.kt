@@ -484,6 +484,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     override fun onResume() {
         super.onResume()
+        isInForeground = true
         window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         if (isStreamStatsVisible) {
             mainHandler.removeCallbacks(updateStreamStatsRunnable)
@@ -502,6 +503,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     override fun onStop() {
         super.onStop()
+        isInForeground = false
         mainHandler.removeCallbacks(clockTickRunnable)
         mainHandler.removeCallbacks(hideBannerRunnable)
         mainHandler.removeCallbacks(hideTvGuideRunnable)
@@ -4397,6 +4399,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     }
 
     companion object {
+        @Volatile
+        var isInForeground: Boolean = false
         private const val REQ_VOICE_SEARCH = 2001
         private const val REQ_STORAGE_PERM = 2002
         private const val TV_GUIDE_TIMEOUT_MS = 10_000L
