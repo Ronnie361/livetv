@@ -1,6 +1,6 @@
 # Maintainer: Ronnie361 <https://github.com/Ronnie361/livetv>
 pkgname=livetv-linux
-pkgver=1.4.0
+pkgver=1.4.1
 pkgrel=1
 pkgdesc="Lightweight native Linux desktop Live TV player (PyQt6 + libmpv) for CachyOS / Arch Linux"
 arch=('any')

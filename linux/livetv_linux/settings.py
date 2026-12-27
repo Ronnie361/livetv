@@ -65,6 +65,8 @@ def default_cache_dir() -> Path:
 
 @dataclass
 class Settings:
+    cncverse_enabled: bool = True
+    manifest_urls: List[str] = field(default_factory=list)
     samsung_enabled: bool = True
     samsung_region: str = "in"
     xiaomi_enabled: bool = False
@@ -123,7 +125,14 @@ class SettingsStore:
             for p in raw.get("custom_playlists", [])
             if isinstance(p, dict) and p.get("url")
         ]
+        manifest_urls = [
+            str(u).strip()
+            for u in raw.get("manifest_urls", [])
+            if isinstance(u, str) and u.strip()
+        ]
         return Settings(
+            cncverse_enabled=bool(raw.get("cncverse_enabled", True)),
+            manifest_urls=list(dict.fromkeys(manifest_urls)),
             samsung_enabled=bool(raw.get("samsung_enabled", True)),
             samsung_region=str(raw.get("samsung_region", "in") or "in").lower(),
             xiaomi_enabled=bool(raw.get("xiaomi_enabled", False)),
@@ -149,6 +158,8 @@ class SettingsStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         s = self.settings
         payload = {
+            "cncverse_enabled": s.cncverse_enabled,
+            "manifest_urls": list(dict.fromkeys(u.strip() for u in s.manifest_urls if u.strip())),
             "samsung_enabled": s.samsung_enabled,
             "samsung_region": s.samsung_region,
             "xiaomi_enabled": s.xiaomi_enabled,

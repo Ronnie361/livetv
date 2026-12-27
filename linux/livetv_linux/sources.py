@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
+import hashlib
 import json
 import re
 import time
 import urllib.request
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 from .classifier import LanguageClassifier, is_hd_name, normalize_category, normalize_key
 from .models import Channel, PlaylistConfig, StreamSource, StreamSpec
@@ -210,6 +212,149 @@ def parse_samsung_json(
     return out
 
 
+def normalize_manifest_url(raw: str) -> str:
+    url = raw.strip()
+    if not url:
+        return ""
+    if url.lower().startswith("stremio://"):
+        url = "https://" + url[len("stremio://") :]
+    if not url.lower().endswith("/manifest.json"):
+        url = url.rstrip("/") + "/manifest.json"
+    return url
+
+
+def derive_addon_base(manifest_url: str) -> str:
+    url = normalize_manifest_url(manifest_url)
+    if url.lower().endswith("/manifest.json"):
+        return url[: -len("/manifest.json")].rstrip("/")
+    return url.rstrip("/")
+
+
+def decode_cnc_payload(raw_id: str) -> Tuple[str, List[StreamSpec], str] | None:
+    """Decode `cnc:<base64>` Stremio meta IDs matching Android CncPayloadDecoder."""
+    if not raw_id.startswith("cnc:"):
+        return None
+    b64_part = raw_id[4:].strip().replace("-", "+").replace("_", "/")
+    pad = (-len(b64_part)) % 4
+    try:
+        decoded = base64.b64decode(b64_part + ("=" * pad)).decode("utf-8")
+    except Exception:
+        return None
+    sep = decoded.find("::")
+    if sep <= 0:
+        return None
+    provider = decoded[:sep].strip()
+    json_text = decoded[sep + 2 :].strip()
+    if not provider or not json_text:
+        return None
+    try:
+        parsed = json.loads(json_text)
+    except Exception:
+        return None
+    items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+    specs: List[StreamSpec] = []
+    nation = ""
+    for obj in items:
+        if not isinstance(obj, dict):
+            continue
+        url = str(obj.get("url", "")).strip()
+        if not url:
+            continue
+        if not nation:
+            nation = str(obj.get("nation", "")).strip()
+        raw_headers = obj.get("headers") if isinstance(obj.get("headers"), dict) else {}
+        headers = {str(k): str(v) for k, v in raw_headers.items() if v}
+        drm_keys = obj.get("drmKeys") if isinstance(obj.get("drmKeys"), dict) else {}
+        kid = str(obj.get("keyid", obj.get("keyId", ""))).strip()
+        key = str(obj.get("key", "")).strip()
+        if (not kid or not key) and drm_keys:
+            for dk, dv in drm_keys.items():
+                if dk and dv:
+                    kid, key = str(dk).strip(), str(dv).strip()
+                    break
+        specs.append(
+            StreamSpec(
+                url=url,
+                title=str(obj.get("title", "")).strip(),
+                user_agent=str(obj.get("userAgent", "")).strip(),
+                cookie=str(obj.get("cookie", "")).strip(),
+                headers=headers,
+                clearkey_kid=kid,
+                clearkey_key=key,
+            )
+        )
+    if not specs:
+        return None
+    return provider, specs, nation
+
+
+def load_manifest_channels(
+    manifest_url: str,
+    classifier: LanguageClassifier,
+    cache_dir: Path,
+    force_network: bool = False,
+    start_number: int = 101,
+) -> List[Channel]:
+    norm_url = normalize_manifest_url(manifest_url)
+    if not norm_url:
+        return []
+    addon_base = derive_addon_base(norm_url)
+    url_hash = hashlib.sha1(norm_url.encode("utf-8")).hexdigest()[:10]
+    raw_manifest = _cached_fetch(cache_dir / f"cnc_manifest_{url_hash}.json", [norm_url], force_network)
+    if not raw_manifest:
+        return []
+    try:
+        manifest_json = json.loads(raw_manifest.decode("utf-8"))
+    except Exception:
+        return []
+
+    catalogs = manifest_json.get("catalogs") or []
+    channels: List[Channel] = []
+    num = start_number
+    for cat_obj in catalogs:
+        if not isinstance(cat_obj, dict) or cat_obj.get("type") != "tv":
+            continue
+        cat_id = str(cat_obj.get("id", "")).strip()
+        if not cat_id:
+            continue
+        cat_url = f"{addon_base}/catalog/tv/{cat_id}.json"
+        raw_cat = _cached_fetch(cache_dir / f"cnc_cat_{url_hash}_{cat_id}.json", [cat_url], force_network)
+        if not raw_cat:
+            continue
+        try:
+            metas = json.loads(raw_cat.decode("utf-8")).get("metas") or []
+        except Exception:
+            continue
+        for meta in metas:
+            if not isinstance(meta, dict):
+                continue
+            raw_id = str(meta.get("id", "")).strip()
+            name = str(meta.get("name", "")).strip()
+            if not raw_id or not name:
+                continue
+            decoded = decode_cnc_payload(raw_id)
+            if decoded is None:
+                continue
+            provider, specs, nation = decoded
+            category = normalize_category(nation)
+            langs = classifier.classify(name, category)
+            poster = str(meta.get("poster", "")).strip()
+            channels.append(
+                Channel(
+                    number=num,
+                    name=name,
+                    normalized_name=normalize_key(name),
+                    category=category,
+                    languages=langs,
+                    is_hd=is_hd_name(name),
+                    poster=poster,
+                    sources=[StreamSource(provider=provider, streams=specs)],
+                )
+            )
+            num += 1
+    return channels
+
+
 def load_all_channels(
     settings: Settings,
     classifier: LanguageClassifier,
@@ -234,6 +379,10 @@ def load_all_channels(
                     if lang not in existing.languages:
                         existing.languages.append(lang)
                 existing.sources.extend(ch.sources)
+
+    if settings.cncverse_enabled and settings.manifest_urls:
+        for idx, m_url in enumerate(settings.manifest_urls):
+            ingest(load_manifest_channels(m_url, classifier, cdir, force_network, start_number=101 + idx * 5000))
 
     if settings.samsung_enabled:
         raw = _cached_fetch(cdir / f"samsung_{settings.samsung_region}.json", SAMSUNG_URLS, force_network)

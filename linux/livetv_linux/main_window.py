@@ -37,7 +37,7 @@ from .models import Channel, PlaylistConfig
 from .mpv_player import MpvVideoWidget
 from .repository import build_all_languages_with_counts, build_categories, filter_channels
 from .settings import STANDARD_LANGUAGES, SettingsStore, format_language_label
-from .sources import load_all_channels
+from .sources import load_all_channels, normalize_manifest_url
 
 DARK_STYLE = """
 QMainWindow, QDialog { background-color: #0b0e14; color: #f2f5f8; }
@@ -82,7 +82,7 @@ class SettingsDialog(QDialog):
     def __init__(self, store: SettingsStore, discovered_languages: List[str], parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("LiveTV Settings")
-        self.resize(560, 480)
+        self.resize(600, 560)
         self.store = store
         self.sources_changed = False
         s = store.settings
@@ -94,6 +94,26 @@ class SettingsDialog(QDialog):
         # --- Tab 1: Sources ---
         src_tab = QWidget()
         src_form = QFormLayout(src_tab)
+
+        self.chk_cnc = QCheckBox("Enable CNCVerse / Stremio Manifest Addon")
+        self.chk_cnc.setChecked(s.cncverse_enabled)
+        src_form.addRow(self.chk_cnc)
+
+        self.manifest_list = QListWidget()
+        self.manifest_list.setMaximumHeight(90)
+        for u in s.manifest_urls:
+            self.manifest_list.addItem(QListWidgetItem(u))
+        src_form.addRow(self.manifest_list)
+
+        mf_btns = QHBoxLayout()
+        btn_add_mf = QPushButton("Add Manifest URL")
+        btn_del_mf = QPushButton("Remove Manifest")
+        btn_add_mf.clicked.connect(self._add_manifest)
+        btn_del_mf.clicked.connect(self._remove_manifest)
+        mf_btns.addWidget(btn_add_mf)
+        mf_btns.addWidget(btn_del_mf)
+        src_form.addRow(mf_btns)
+
         self.chk_samsung = QCheckBox("Enable Samsung TV+ (i.mjh.nz)")
         self.chk_samsung.setChecked(s.samsung_enabled)
         self.cmb_samsung_region = QComboBox()
@@ -123,6 +143,7 @@ class SettingsDialog(QDialog):
         # Custom M3U playlists
         src_form.addRow(QLabel("Custom M3U/M3U8 Playlists:"))
         self.playlist_list = QListWidget()
+        self.playlist_list.setMaximumHeight(90)
         for pl in s.custom_playlists:
             item = QListWidgetItem(f"{pl.name} — {pl.url}")
             item.setData(Qt.ItemDataRole.UserRole, pl)
@@ -181,6 +202,24 @@ class SettingsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
+    def _add_manifest(self) -> None:
+        url, ok = QInputDialog.getText(
+            self,
+            "Add Manifest URL",
+            "Stremio / CNCVerse manifest URL (https://.../manifest.json or stremio://...):",
+        )
+        if not ok or not url.strip():
+            return
+        norm = normalize_manifest_url(url)
+        if norm:
+            self.manifest_list.addItem(QListWidgetItem(norm))
+            self.chk_cnc.setChecked(True)
+
+    def _remove_manifest(self) -> None:
+        row = self.manifest_list.currentRow()
+        if row >= 0:
+            self.manifest_list.takeItem(row)
+
     def _add_playlist(self) -> None:
         url, ok = QInputDialog.getText(self, "Add M3U Playlist", "Playlist URL (http/https):")
         if not ok or not url.strip():
@@ -210,6 +249,8 @@ class SettingsDialog(QDialog):
     def _save_and_accept(self) -> None:
         s = self.store.settings
         old_src_state = (
+            s.cncverse_enabled,
+            list(s.manifest_urls),
             s.samsung_enabled,
             s.samsung_region,
             s.public_iptv_enabled,
@@ -220,6 +261,14 @@ class SettingsDialog(QDialog):
             [(p.url, p.enabled) for p in s.custom_playlists],
         )
 
+        s.cncverse_enabled = self.chk_cnc.isChecked()
+        s.manifest_urls = list(
+            dict.fromkeys(
+                normalize_manifest_url(self.manifest_list.item(i).text())
+                for i in range(self.manifest_list.count())
+                if self.manifest_list.item(i).text().strip()
+            )
+        )
         s.samsung_enabled = self.chk_samsung.isChecked()
         s.samsung_region = self.cmb_samsung_region.currentText()
         s.public_iptv_enabled = self.chk_iptv.isChecked()
@@ -246,6 +295,8 @@ class SettingsDialog(QDialog):
         self.store.save()
 
         new_src_state = (
+            s.cncverse_enabled,
+            list(s.manifest_urls),
             s.samsung_enabled,
             s.samsung_region,
             s.public_iptv_enabled,

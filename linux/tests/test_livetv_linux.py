@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ from livetv_linux.classifier import LanguageClassifier, normalize_category, norm
 from livetv_linux.models import Channel, PlaylistConfig, StreamStats
 from livetv_linux.repository import build_all_languages_with_counts, build_categories, filter_channels
 from livetv_linux.settings import SettingsStore, format_language_label
-from livetv_linux.sources import parse_m3u, parse_samsung_json
+from livetv_linux.sources import decode_cnc_payload, normalize_manifest_url, parse_m3u, parse_samsung_json
 
 
 class LiveTvLinuxTests(unittest.TestCase):
@@ -168,6 +169,27 @@ https://cdn.example/sun.mpd|Origin=https://example.com
             self.assertEqual(len(reloaded.custom_playlists), 1)
             self.assertIn("sun tv", reloaded.favourites)
             self.assertEqual(reloaded.last_channel, "sun tv")
+
+    def test_cnc_manifest_url_and_payload_decoding(self) -> None:
+        self.assertEqual(
+            normalize_manifest_url("stremio://addon.example.org/u/tok"),
+            "https://addon.example.org/u/tok/manifest.json",
+        )
+        self.assertEqual(
+            normalize_manifest_url("https://addon.example.org/u/tok/manifest.json"),
+            "https://addon.example.org/u/tok/manifest.json",
+        )
+        raw_payload = 'JioTvPlus::[{"url":"https://cdn.example/star.mpd","nation":"Entertainment","userAgent":"UA","drmKeys":{"00112233":"44556677"}}]'
+        raw_id = "cnc:" + base64.urlsafe_b64encode(raw_payload.encode("utf-8")).decode("ascii").rstrip("=")
+        decoded = decode_cnc_payload(raw_id)
+        assert decoded is not None
+        provider, specs, nation = decoded
+        self.assertEqual(provider, "JioTvPlus")
+        self.assertEqual(nation, "Entertainment")
+        self.assertEqual(len(specs), 1)
+        self.assertEqual(specs[0].url, "https://cdn.example/star.mpd")
+        self.assertEqual(specs[0].clearkey_kid, "00112233")
+        self.assertEqual(specs[0].clearkey_key, "44556677")
 
 
 if __name__ == "__main__":
