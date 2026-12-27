@@ -84,6 +84,8 @@ class Settings:
     favourites: Set[str] = field(default_factory=set)
     recently_viewed: List[str] = field(default_factory=list)
     last_channel: str = ""
+    last_mode: str = "all"
+    last_arg: str = ""
 
     hwdec: str = "auto-safe"
     volume: int = 100
@@ -149,6 +151,8 @@ class SettingsStore:
             favourites=set(raw.get("favourites", [])),
             recently_viewed=list(raw.get("recently_viewed", []))[:30],
             last_channel=str(raw.get("last_channel", "")),
+            last_mode=str(raw.get("last_mode", "all") or "all"),
+            last_arg=str(raw.get("last_arg", "")),
             hwdec=str(raw.get("hwdec", "auto-safe") or "auto-safe"),
             volume=max(0, min(130, int(raw.get("volume", 100)))),
             show_stats_hud=bool(raw.get("show_stats_hud", False)),
@@ -179,6 +183,8 @@ class SettingsStore:
             "favourites": sorted(s.favourites),
             "recently_viewed": s.recently_viewed[:30],
             "last_channel": s.last_channel,
+            "last_mode": s.last_mode,
+            "last_arg": s.last_arg,
             "hwdec": s.hwdec,
             "volume": s.volume,
             "show_stats_hud": s.show_stats_hud,

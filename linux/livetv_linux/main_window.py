@@ -324,9 +324,9 @@ class LiveTvMainWindow(QMainWindow):
         self.all_channels: List[Channel] = []
         self.active_channels: List[Channel] = []
         self.current_channel: Channel | None = None
-        self.active_mode = "all"
-        self.active_arg = ""
-        self.showing_language_picker = False
+        self.active_mode = self.store.settings.last_mode or "all"
+        self.active_arg = self.store.settings.last_arg
+        self.showing_language_picker = self.active_mode == "lang"
 
         self._build_ui()
         self._bind_shortcuts()
@@ -624,6 +624,10 @@ class LiveTvMainWindow(QMainWindow):
         self.active_mode = mode
         self.active_arg = arg
         s = self.store.settings
+        if mode != "search" and (s.last_mode != mode or s.last_arg != arg):
+            s.last_mode = mode
+            s.last_arg = arg
+            self.store.save()
         self.active_channels = filter_channels(
             self.all_channels,
             mode=mode,

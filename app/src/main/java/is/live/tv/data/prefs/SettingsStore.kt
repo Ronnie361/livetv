@@ -7,6 +7,7 @@ import `is`.live.tv.data.jio.JioAuthData
 import `is`.live.tv.data.model.AspectMode
 import `is`.live.tv.data.model.BufferPreset
 import `is`.live.tv.data.model.ChannelNumbering
+import `is`.live.tv.data.model.FilterMode
 import `is`.live.tv.data.model.LiveEdgeOffset
 import `is`.live.tv.data.model.PlaylistConfig
 import `is`.live.tv.data.model.RefreshInterval
@@ -439,6 +440,70 @@ class SettingsStore(context: Context) {
         prefs.edit().putString(KEY_CHANNEL_AUDIO_PREFS, obj.toString()).apply()
     }
 
+    data class SavedGuideSection(
+        val mode: FilterMode,
+        val label: String,
+        val fromLang: Boolean,
+        val selectedCategory: String?
+    )
+
+    fun saveLastGuideSection(
+        mode: FilterMode,
+        label: String,
+        fromLang: Boolean,
+        selectedCategory: String?
+    ) {
+        if (mode is FilterMode.Search) return
+        val obj = JSONObject().apply {
+            put("label", label)
+            put("fromLang", fromLang)
+            put("selectedCategory", selectedCategory ?: "")
+            when (mode) {
+                FilterMode.All -> put("type", "all")
+                FilterMode.RecentlyViewed -> put("type", "recent")
+                FilterMode.Favourites -> put("type", "fav")
+                FilterMode.HdChannels -> put("type", "hd")
+                is FilterMode.Language -> {
+                    put("type", "lang")
+                    put("arg1", mode.language)
+                }
+                is FilterMode.Category -> {
+                    put("type", "cat")
+                    put("arg1", mode.category)
+                    put("arg2", mode.language ?: "")
+                }
+                is FilterMode.Search -> return
+            }
+        }
+        prefs.edit().putString(KEY_LAST_GUIDE_SECTION, obj.toString()).apply()
+    }
+
+    fun loadLastGuideSection(): SavedGuideSection? {
+        val raw = prefs.getString(KEY_LAST_GUIDE_SECTION, null) ?: return null
+        if (raw.isBlank()) return null
+        return try {
+            val obj = JSONObject(raw)
+            val type = obj.optString("type", "")
+            val arg1 = obj.optString("arg1", "").trim()
+            val arg2 = obj.optString("arg2", "").trim()
+            val mode: FilterMode = when (type) {
+                "all" -> FilterMode.All
+                "recent" -> FilterMode.RecentlyViewed
+                "fav" -> FilterMode.Favourites
+                "hd" -> FilterMode.HdChannels
+                "lang" -> if (arg1.isNotEmpty()) FilterMode.Language(arg1) else FilterMode.All
+                "cat" -> if (arg1.isNotEmpty()) FilterMode.Category(arg1, arg2.ifEmpty { null }) else FilterMode.All
+                else -> return null
+            }
+            val label = obj.optString("label", "").ifBlank { arg1.ifBlank { "All Channels" } }
+            val fromLang = obj.optBoolean("fromLang", false)
+            val selCat = obj.optString("selectedCategory", "").ifBlank { null }
+            SavedGuideSection(mode, label, fromLang, selCat)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     var jioMobile: String
         get() = prefs.getString(KEY_JIO_MOBILE, "") ?: ""
         set(value) = prefs.edit().putString(KEY_JIO_MOBILE, value.trim()).apply()
@@ -658,6 +723,7 @@ class SettingsStore(context: Context) {
         private const val KEY_FAVOURITES = "favourites"
         private const val KEY_RECENTLY_VIEWED = "recently_viewed"
         private const val KEY_LAST_CHANNEL = "last_channel"
+        private const val KEY_LAST_GUIDE_SECTION = "last_guide_section"
         private const val KEY_PREFERRED_SOURCES = "preferred_sources"
         private const val KEY_CHANNEL_AUDIO_PREFS = "channel_audio_prefs"
         private const val KEY_JIO_AUTH_JSON = "jio_auth_json"

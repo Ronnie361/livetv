@@ -439,6 +439,18 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         applyAccentTheme(AccentStyler.parseColor(settings.accentColorHex))
         applySubtitleStyle()
         pendingDeepLinkChannelKey = TvLauncherBridge.parseChannelKey(intent)
+        val savedSection = if (settings.hasCompletedSetup && pendingDeepLinkChannelKey == null) {
+            settings.loadLastGuideSection()
+        } else {
+            null
+        }
+        if (savedSection != null) {
+            activeFilterMode = savedSection.mode
+            activeFilterLabel = savedSection.label
+            cameFromLanguagePicker = savedSection.fromLang
+            selectedCategory = savedSection.selectedCategory
+            pendingOpenRequest = Triple(savedSection.mode, savedSection.label, savedSection.fromLang)
+        }
 
         setUiState(if (settings.hasCompletedSetup) UiState.TV_GUIDE else UiState.SETUP)
         applyResponsiveLayout()
@@ -2618,6 +2630,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         activeFilterLabel = label
         activeZapList = list
         cameFromLanguagePicker = fromLang
+        settings.saveLastGuideSection(mode, label, fromLang, selectedCategory)
         channelListHeader.text = label
         portraitBackIcon.visibility = View.VISIBLE
         portraitHeaderTitle.text = label
