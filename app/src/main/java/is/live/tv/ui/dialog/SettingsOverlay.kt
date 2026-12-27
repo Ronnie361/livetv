@@ -87,6 +87,7 @@ class SettingsOverlay(
         BANNER_BUTTONS,
         PLAYBACK,
         HIDDEN_LANGUAGES,
+        PREFERRED_LANGUAGES,
         CATEGORIES,
         PREFERRED_AUDIO,
         ACCENT_COLOR,
@@ -97,6 +98,7 @@ class SettingsOverlay(
     private var currentPage: Page = Page.ROOT
     private var regionPickerTarget: Page = Page.SOURCE_SAMSUNG
     private var movingCategory: String? = null
+    private var movingPreferredLang: String? = null
     private var movingButtonKey: String? = null
     private var movingSourceKey: String? = null
     private var movingEnteredAtMs: Long = 0L
@@ -114,7 +116,7 @@ class SettingsOverlay(
     private val adapter = SimplePillAdapter(
         onItemClick = { item -> handleItemClick(item) },
         onItemFocused = { item ->
-            if (movingCategory == null && movingButtonKey == null && movingSourceKey == null) {
+            if (movingCategory == null && movingPreferredLang == null && movingButtonKey == null && movingSourceKey == null) {
                 detailTitle.text = item.title
                 detailHint.text = item.detailHint
             }
@@ -150,6 +152,7 @@ class SettingsOverlay(
 
     fun hide() {
         movingCategory = null
+        movingPreferredLang = null
         movingButtonKey = null
         movingSourceKey = null
         swallowKeyUpAfterLongPress = false
@@ -166,6 +169,14 @@ class SettingsOverlay(
             swallowKeyUpAfterLongPress = false
             swallowKeyUpAfterConfirm = false
             renderPage(Page.CATEGORIES, resetFocus = false, focusItemId = prevCat?.let { "edit_cat:$it" })
+            return true
+        }
+        if (movingPreferredLang != null) {
+            val prevLang = movingPreferredLang
+            movingPreferredLang = null
+            swallowKeyUpAfterLongPress = false
+            swallowKeyUpAfterConfirm = false
+            renderPage(Page.PREFERRED_LANGUAGES, resetFocus = false, focusItemId = prevLang?.let { "pref_lang:$it" })
             return true
         }
         if (movingButtonKey != null) {
@@ -194,7 +205,7 @@ class SettingsOverlay(
             Page.SOURCE_SAMSUNG, Page.SOURCE_XIAOMI, Page.SOURCE_TCL,
             Page.SOURCE_IPTV_ORG, Page.SOURCE_PLAYLISTS -> navigateTo(Page.SOURCES)
             Page.REGION_PICKER -> navigateTo(regionPickerTarget)
-            Page.HIDDEN_LANGUAGES, Page.CATEGORIES, Page.ACCENT_COLOR,
+            Page.HIDDEN_LANGUAGES, Page.PREFERRED_LANGUAGES, Page.CATEGORIES, Page.ACCENT_COLOR,
             Page.BANNER_BUTTONS, Page.SUBTITLES -> navigateTo(Page.DISPLAY)
             Page.PREFERRED_AUDIO -> navigateTo(Page.PLAYBACK)
         }
@@ -208,6 +219,7 @@ class SettingsOverlay(
 
     private fun navigateTo(page: Page) {
         movingCategory = null
+        movingPreferredLang = null
         movingButtonKey = null
         movingSourceKey = null
         swallowKeyUpAfterLongPress = false
@@ -644,6 +656,12 @@ class SettingsOverlay(
                 headerTitle.text = "Display & Interface"
                 subtitleView.text = "Personalize guide navigation and appearance"
                 val hiddenCount = settings.excludedLanguages.size
+                val preferredLangs = settings.preferredLanguages.filterNot { it in settings.excludedLanguages }
+                val preferredSummary = when {
+                    preferredLangs.isEmpty() -> "None pinned"
+                    preferredLangs.size <= 2 -> preferredLangs.joinToString(", ")
+                    else -> "${preferredLangs.take(2).joinToString(", ")} +${preferredLangs.size - 2}"
+                }
                 val timeoutLabel = if (settings.bannerTimeoutSeconds == 0) "Never" else "${settings.bannerTimeoutSeconds}s"
                 val accentName = AccentStyler.PRESETS.firstOrNull {
                     it.hex.equals(settings.accentColorHex, ignoreCase = true)
@@ -654,6 +672,18 @@ class SettingsOverlay(
                         "Channel Languages",
                         if (hiddenCount == 0) "All shown" else "$hiddenCount hidden",
                         "Select which channel languages appear in TV Guide and categories."
+                    ),
+                    SimplePillItem(
+                        "sort_by_language",
+                        "Sort Channels by Language",
+                        if (settings.sortByLanguage) "On" else "Off",
+                        "Group and sort channel lists by language, with your preferred languages pinned at the top."
+                    ),
+                    SimplePillItem(
+                        "open_preferred_langs",
+                        "Preferred Languages",
+                        preferredSummary,
+                        "Pin your preferred language(s) at the top of language-sorted channel lists and the category language picker. Long-press OK to reorder pinned languages."
                     ),
                     SimplePillItem(
                         "open_categories",
@@ -831,6 +861,38 @@ class SettingsOverlay(
                         checked = lang !in hidden
                     )
                 }
+            }
+            Page.PREFERRED_LANGUAGES -> {
+                headerTitle.text = "Preferred Languages"
+                subtitleView.text = "Pinned languages appear first when sorting by language"
+                val ordered = orderedPreferredLanguagesList()
+                val pinned = settings.preferredLanguages.filterNot { it in settings.excludedLanguages }
+                val items = ordered.map { lang ->
+                    val rank = pinned.indexOf(lang)
+                    val isPinned = rank >= 0
+                    val isMoving = movingPreferredLang == lang
+                    SimplePillItem(
+                        id = "pref_lang:$lang",
+                        title = lang,
+                        value = when {
+                            isMoving -> "↕ MOVING"
+                            isPinned -> "#${rank + 1}"
+                            else -> ""
+                        },
+                        detailHint = when {
+                            isMoving -> "Moving $lang — Press ▲ / ▼ to change priority, then OK to save."
+                            isPinned -> "Pinned at #${rank + 1}. OK: Unpin $lang\nLong-press OK: Reorder priority (▲ / ▼, then OK to confirm)."
+                            else -> "Press OK to pin $lang near the top of language-sorted channel lists."
+                        },
+                        checked = isPinned
+                    )
+                }
+                items + SimplePillItem(
+                    "reset_pref_langs",
+                    "Reset Preferred Languages",
+                    "",
+                    "Clear all pinned languages and use alphabetical language order."
+                )
             }
             Page.CATEGORIES -> {
                 headerTitle.text = "Categories & Order"
@@ -1278,6 +1340,12 @@ class SettingsOverlay(
                 onPlaybackSettingsChanged()
             }
             item.id == "open_hidden_langs" -> navigateTo(Page.HIDDEN_LANGUAGES)
+            item.id == "sort_by_language" -> {
+                settings.sortByLanguage = !settings.sortByLanguage
+                renderPage(Page.DISPLAY, resetFocus = false)
+                onFiltersChanged()
+            }
+            item.id == "open_preferred_langs" -> navigateTo(Page.PREFERRED_LANGUAGES)
             item.id == "open_categories" -> navigateTo(Page.CATEGORIES)
             item.id == "skip_lang_selection" -> {
                 settings.noLanguageFilterMode = !settings.noLanguageFilterMode
@@ -1362,6 +1430,52 @@ class SettingsOverlay(
                 renderPage(Page.HIDDEN_LANGUAGES, resetFocus = false)
                 onFiltersChanged()
             }
+            item.id.startsWith("pref_lang:") -> {
+                val lang = item.id.removePrefix("pref_lang:")
+                val now = SystemClock.uptimeMillis()
+                val activeMoving = movingPreferredLang
+                if (activeMoving != null) {
+                    if (activeMoving == lang && (swallowKeyUpAfterLongPress || (now - movingEnteredAtMs) < 450L)) {
+                        swallowKeyUpAfterLongPress = false
+                        return
+                    }
+                    swallowKeyUpAfterLongPress = false
+                    if (activeMoving != lang) {
+                        val pinned = settings.preferredLanguages.filterNot { it in settings.excludedLanguages }.toMutableList()
+                        val fromIdx = pinned.indexOf(activeMoving)
+                        val toIdx = pinned.indexOf(lang)
+                        if (fromIdx >= 0 && toIdx >= 0) {
+                            pinned.removeAt(fromIdx)
+                            pinned.add(toIdx, activeMoving)
+                            settings.preferredLanguages = pinned
+                            onFiltersChanged()
+                        }
+                    }
+                    movingPreferredLang = null
+                    movingConfirmedAtMs = now
+                    renderPage(Page.PREFERRED_LANGUAGES, resetFocus = false, focusItemId = "pref_lang:$activeMoving")
+                } else {
+                    if ((now - movingConfirmedAtMs) < 350L) return
+                    val next = settings.preferredLanguages.filterNot { it in settings.excludedLanguages }.toMutableList()
+                    if (lang in next) {
+                        next.remove(lang)
+                    } else {
+                        next.add(lang)
+                        if (!settings.sortByLanguage) {
+                            settings.sortByLanguage = true
+                        }
+                    }
+                    settings.preferredLanguages = next
+                    onFiltersChanged()
+                    renderPage(Page.PREFERRED_LANGUAGES, resetFocus = false, focusItemId = item.id)
+                }
+            }
+            item.id == "reset_pref_langs" -> {
+                movingPreferredLang = null
+                settings.preferredLanguages = emptyList()
+                onFiltersChanged()
+                renderPage(Page.PREFERRED_LANGUAGES, resetFocus = false)
+            }
             item.id.startsWith("pref_audio:") -> {
                 settings.preferredAudioLang = item.id.removePrefix("pref_audio:")
                 renderPage(Page.PREFERRED_AUDIO, resetFocus = false)
@@ -1386,6 +1500,17 @@ class SettingsOverlay(
             swallowKeyUpAfterLongPress = true
             swallowKeyUpAfterConfirm = false
             renderPage(Page.CATEGORIES, resetFocus = false, focusItemId = "edit_cat:$cat")
+            return true
+        }
+        if (currentPage == Page.PREFERRED_LANGUAGES && item.id.startsWith("pref_lang:")) {
+            val lang = item.id.removePrefix("pref_lang:")
+            val pinned = settings.preferredLanguages.filterNot { it in settings.excludedLanguages }
+            if (lang !in pinned) return false
+            movingPreferredLang = lang
+            movingEnteredAtMs = SystemClock.uptimeMillis()
+            swallowKeyUpAfterLongPress = true
+            swallowKeyUpAfterConfirm = false
+            renderPage(Page.PREFERRED_LANGUAGES, resetFocus = false, focusItemId = "pref_lang:$lang")
             return true
         }
         if (currentPage == Page.BANNER_BUTTONS && item.id.startsWith("banner_btn:")) {
@@ -1416,7 +1541,11 @@ class SettingsOverlay(
     }
 
     private fun handleItemKey(item: SimplePillItem, keyCode: Int, event: KeyEvent): Boolean {
-        if (currentPage != Page.CATEGORIES && currentPage != Page.BANNER_BUTTONS && currentPage != Page.SOURCE_ORDER) return false
+        if (currentPage != Page.CATEGORIES &&
+            currentPage != Page.PREFERRED_LANGUAGES &&
+            currentPage != Page.BANNER_BUTTONS &&
+            currentPage != Page.SOURCE_ORDER
+        ) return false
 
         if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
             if (event.action == KeyEvent.ACTION_UP) {
@@ -1432,9 +1561,10 @@ class SettingsOverlay(
         }
 
         val isMovingCat = currentPage == Page.CATEGORIES && movingCategory != null
+        val isMovingLang = currentPage == Page.PREFERRED_LANGUAGES && movingPreferredLang != null
         val isMovingBtn = currentPage == Page.BANNER_BUTTONS && movingButtonKey != null
         val isMovingSrc = currentPage == Page.SOURCE_ORDER && movingSourceKey != null
-        if (!isMovingCat && !isMovingBtn && !isMovingSrc) return false
+        if (!isMovingCat && !isMovingLang && !isMovingBtn && !isMovingSrc) return false
         if (event.action != KeyEvent.ACTION_DOWN) return false
 
         return when (keyCode) {
@@ -1442,6 +1572,7 @@ class SettingsOverlay(
                 swallowKeyUpAfterLongPress = false
                 when {
                     isMovingCat -> moveCategoryBy(movingCategory!!, -1)
+                    isMovingLang -> movePreferredLanguageBy(movingPreferredLang!!, -1)
                     isMovingBtn -> moveButtonBy(movingButtonKey!!, -1)
                     else -> moveSourceBy(movingSourceKey!!, -1)
                 }
@@ -1451,6 +1582,7 @@ class SettingsOverlay(
                 swallowKeyUpAfterLongPress = false
                 when {
                     isMovingCat -> moveCategoryBy(movingCategory!!, +1)
+                    isMovingLang -> movePreferredLanguageBy(movingPreferredLang!!, +1)
                     isMovingBtn -> moveButtonBy(movingButtonKey!!, +1)
                     else -> moveSourceBy(movingSourceKey!!, +1)
                 }
@@ -1468,6 +1600,11 @@ class SettingsOverlay(
                         movingCategory = null
                         renderPage(Page.CATEGORIES, resetFocus = false, focusItemId = "edit_cat:$cat")
                     }
+                    isMovingLang -> {
+                        val lang = movingPreferredLang!!
+                        movingPreferredLang = null
+                        renderPage(Page.PREFERRED_LANGUAGES, resetFocus = false, focusItemId = "pref_lang:$lang")
+                    }
                     isMovingBtn -> {
                         val btn = movingButtonKey!!
                         movingButtonKey = null
@@ -1482,6 +1619,19 @@ class SettingsOverlay(
                 true
             }
             else -> false
+        }
+    }
+
+    private fun movePreferredLanguageBy(lang: String, delta: Int) {
+        val list = settings.preferredLanguages.filterNot { it in settings.excludedLanguages }.toMutableList()
+        val idx = list.indexOf(lang)
+        val target = idx + delta
+        if (idx >= 0 && target in list.indices) {
+            list[idx] = list[target]
+            list[target] = lang
+            settings.preferredLanguages = list
+            onFiltersChanged()
+            renderPage(Page.PREFERRED_LANGUAGES, resetFocus = false, focusItemId = "pref_lang:$lang")
         }
     }
 
@@ -1526,6 +1676,13 @@ class SettingsOverlay(
 
     private fun allLanguagesList(): List<String> =
         (STANDARD_LANGUAGES + host?.getAllDiscoveredLanguages().orEmpty()).distinct()
+
+    private fun orderedPreferredLanguagesList(): List<String> {
+        val visible = allLanguagesList().filterNot { it in settings.excludedLanguages }
+        val pinned = settings.preferredLanguages.filter { it in visible }
+        val remaining = visible.filterNot { it in pinned }
+        return pinned + remaining
+    }
 
     private fun orderedCategoriesList(): List<String> {
         val discovered = host?.getAllDiscoveredCategories().orEmpty()

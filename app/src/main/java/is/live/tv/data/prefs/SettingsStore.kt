@@ -79,6 +79,31 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_NO_LANGUAGE_FILTER, false)
         set(value) = prefs.edit().putBoolean(KEY_NO_LANGUAGE_FILTER, value).apply()
 
+    var sortByLanguage: Boolean
+        get() = prefs.getBoolean(KEY_SORT_BY_LANGUAGE, false)
+        set(value) = prefs.edit().putBoolean(KEY_SORT_BY_LANGUAGE, value).apply()
+
+    var preferredLanguages: List<String>
+        get() {
+            val raw = prefs.getString(KEY_PREFERRED_LANGUAGES, null) ?: return emptyList()
+            return try {
+                val arr = JSONArray(raw)
+                buildList(arr.length()) {
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i, "").trim()
+                        if (s.isNotEmpty()) add(s)
+                    }
+                }.distinct()
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+        set(value) {
+            val arr = JSONArray()
+            value.map { it.trim() }.filter { it.isNotEmpty() }.distinct().forEach { arr.put(it) }
+            prefs.edit().putString(KEY_PREFERRED_LANGUAGES, arr.toString()).apply()
+        }
+
     var bannerTimeoutSeconds: Int
         get() = prefs.getInt(KEY_BANNER_TIMEOUT_SEC, 8)
         set(value) = prefs.edit().putInt(KEY_BANNER_TIMEOUT_SEC, value).apply()
@@ -558,6 +583,8 @@ class SettingsStore(context: Context) {
         private const val KEY_USE_STB_NUMBERS = "use_stb_numbers"
         private const val KEY_CHANNEL_NUMBERING = "channel_numbering_mode"
         private const val KEY_CACHED_CATEGORIES = "cached_categories"
+        private const val KEY_SORT_BY_LANGUAGE = "sort_by_language"
+        private const val KEY_PREFERRED_LANGUAGES = "preferred_languages"
         private const val KEY_VISIBLE_BANNER_BUTTONS = "visible_banner_buttons"
         private const val KEY_BANNER_BUTTON_ORDER = "banner_button_order"
         // TV Guide is always visible; LIVE appears ONLY during catch-up replay.

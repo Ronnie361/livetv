@@ -369,7 +369,8 @@ class CatalogRepository(
         channels: List<Channel>,
         category: String,
         excludedLanguages: Set<String>,
-        hiddenCategories: Set<String> = emptySet()
+        hiddenCategories: Set<String> = emptySet(),
+        preferredLanguages: List<String> = emptyList()
     ): List<String> {
         val counts = LinkedHashMap<String, Int>()
         for (ch in channels) {
@@ -381,9 +382,11 @@ class CatalogRepository(
                 }
             }
         }
+        val preferredRank = buildPreferredLanguageRank(preferredLanguages)
         return counts.entries
             .sortedWith(
-                compareBy<Map.Entry<String, Int>> { it.key == "Others" }
+                compareBy<Map.Entry<String, Int>> { preferredRank[it.key.lowercase()] ?: Int.MAX_VALUE }
+                    .thenBy { it.key == "Others" }
                     .thenBy {
                         when (it.key) {
                             "Hindi" -> 0
@@ -403,9 +406,11 @@ class CatalogRepository(
         excludedLanguages: Set<String>,
         favourites: Set<String>,
         recentNames: List<String>,
-        hiddenCategories: Set<String> = emptySet()
+        hiddenCategories: Set<String> = emptySet(),
+        sortByLanguage: Boolean = false,
+        preferredLanguages: List<String> = emptyList()
     ): List<Channel> {
-        return when (filterMode) {
+        val filtered = when (filterMode) {
             FilterMode.All -> channels.filter { hasVisibleLanguage(it, excludedLanguages) }
             FilterMode.HdChannels -> channels.filter { it.isHd && hasVisibleLanguage(it, excludedLanguages) }
             FilterMode.Favourites -> channels.filter {
@@ -438,6 +443,66 @@ class CatalogRepository(
                 }
             }
         }
+        if (!sortByLanguage || filterMode is FilterMode.RecentlyViewed || filtered.size <= 1) {
+            return filtered
+        }
+        return sortChannelsByLanguage(filtered, excludedLanguages, preferredLanguages)
+    }
+
+    private fun buildPreferredLanguageRank(preferredLanguages: List<String>): Map<String, Int> {
+        if (preferredLanguages.isEmpty()) return emptyMap()
+        val rank = HashMap<String, Int>(preferredLanguages.size)
+        for (lang in preferredLanguages) {
+            val key = lang.trim().lowercase()
+            if (key.isNotEmpty() && key !in rank) {
+                rank[key] = rank.size
+            }
+        }
+        return rank
+    }
+
+    private fun primarySortLanguage(
+        channel: Channel,
+        excludedLanguages: Set<String>,
+        preferredRank: Map<String, Int>
+    ): String {
+        val visible = channel.languages.filter { it !in excludedLanguages }.ifEmpty { channel.languages }
+        if (visible.isEmpty()) return "Others"
+        if (preferredRank.isNotEmpty()) {
+            var bestLang: String? = null
+            var bestRank = Int.MAX_VALUE
+            for (lang in visible) {
+                val r = preferredRank[lang.lowercase()] ?: Int.MAX_VALUE
+                if (r < bestRank) {
+                    bestRank = r
+                    bestLang = lang
+                }
+            }
+            if (bestLang != null) return bestLang
+        }
+        return visible
+            .filterNot { it.equals("Others", ignoreCase = true) }
+            .minByOrNull { it.lowercase() }
+            ?: "Others"
+    }
+
+    private fun sortChannelsByLanguage(
+        channels: List<Channel>,
+        excludedLanguages: Set<String>,
+        preferredLanguages: List<String>
+    ): List<Channel> {
+        val preferredRank = buildPreferredLanguageRank(preferredLanguages)
+        return channels.sortedWith(
+            compareBy<Channel> { ch ->
+                val lang = primarySortLanguage(ch, excludedLanguages, preferredRank)
+                preferredRank[lang.lowercase()] ?: Int.MAX_VALUE
+            }.thenBy { ch ->
+                val lang = primarySortLanguage(ch, excludedLanguages, preferredRank)
+                lang.isBlank() || lang.equals("Others", ignoreCase = true)
+            }.thenBy { ch ->
+                primarySortLanguage(ch, excludedLanguages, preferredRank).lowercase()
+            }
+        )
     }
 
     private fun hasVisibleLanguage(channel: Channel, excludedLanguages: Set<String>): Boolean =

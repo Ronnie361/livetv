@@ -1,6 +1,7 @@
 package `is`.live.tv.data.repo
 
 import `is`.live.tv.data.lang.LanguageClassifier
+import `is`.live.tv.data.model.Channel
 import `is`.live.tv.data.model.FilterMode
 import `is`.live.tv.data.model.RefreshInterval
 import org.junit.Assert.assertEquals
@@ -449,5 +450,77 @@ class CatalogRepositoryTest {
         assertEquals("Lifestyle", CatalogRepository.normalizeCategory("Travel"))
         assertEquals("Educational", CatalogRepository.normalizeCategory("Education"))
         assertEquals("Others", CatalogRepository.normalizeCategory("Undefined"))
+    }
+
+    @Test
+    fun sorts_channels_by_language_with_preferred_languages_pinned_first() {
+        val repo = CatalogRepository(
+            cacheFile = tempFolder.newFile("cache_lang_sort.json"),
+            classifier = classifier
+        )
+        fun ch(num: Int, name: String, langs: List<String>) = Channel(
+            number = num,
+            name = name,
+            normalizedName = LanguageClassifier.normalizeKey(name),
+            category = "Entertainment",
+            languages = langs,
+            isHd = false,
+            poster = "",
+            sources = emptyList()
+        )
+
+        val channels = listOf(
+            ch(101, "Alpha Unknown", listOf("Others")),
+            ch(102, "Star Plus", listOf("Hindi")),
+            ch(103, "Zee Bangla", listOf("Bengali")),
+            ch(104, "Sun TV", listOf("Tamil")),
+            ch(105, "Discovery", listOf("Hindi", "English", "Tamil")),
+            ch(106, "BBC", listOf("English")),
+            ch(107, "Vijay TV", listOf("Tamil"))
+        )
+
+        val sorted = repo.filterChannels(
+            channels = channels,
+            filterMode = FilterMode.All,
+            excludedLanguages = emptySet(),
+            favourites = emptySet(),
+            recentNames = emptyList(),
+            sortByLanguage = true,
+            preferredLanguages = listOf("Tamil", "English")
+        )
+
+        // Pinned: Tamil (104 Sun TV, 105 Discovery, 107 Vijay TV), then English (106 BBC),
+        // then remaining alphabetically: Bengali (103 Zee Bangla), Hindi (102 Star Plus), then Others (101 Alpha Unknown)
+        assertEquals(
+            listOf("Sun TV", "Discovery", "Vijay TV", "BBC", "Zee Bangla", "Star Plus", "Alpha Unknown"),
+            sorted.map { it.name }
+        )
+
+        // RecentlyViewed preserves recency order even when sortByLanguage is enabled
+        val recent = repo.filterChannels(
+            channels = channels,
+            filterMode = FilterMode.RecentlyViewed,
+            excludedLanguages = emptySet(),
+            favourites = emptySet(),
+            recentNames = listOf(
+                LanguageClassifier.normalizeKey("Alpha Unknown"),
+                LanguageClassifier.normalizeKey("Star Plus"),
+                LanguageClassifier.normalizeKey("Sun TV")
+            ),
+            sortByLanguage = true,
+            preferredLanguages = listOf("Tamil")
+        )
+        assertEquals(listOf("Alpha Unknown", "Star Plus", "Sun TV"), recent.map { it.name })
+
+        // Category language picker also pins preferred languages at the top
+        val langs = repo.buildLanguagesForCategory(
+            channels = channels,
+            category = "Entertainment",
+            excludedLanguages = emptySet(),
+            preferredLanguages = listOf("Tamil", "Bengali")
+        )
+        assertEquals("Tamil", langs[0])
+        assertEquals("Bengali", langs[1])
+        assertEquals("Others", langs.last())
     }
 }

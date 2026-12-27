@@ -40,6 +40,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.LinearLayout
 import kotlin.math.abs
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -48,6 +49,8 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import `is`.live.tv.data.jio.CatchupRequest
@@ -260,6 +263,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private var selectedCategory: String? = null
     private var cameFromLanguagePicker: Boolean = false
     private var isSearchMode: Boolean = false
+    private var pendingShowKeyboardRunnable: Runnable? = null
 
     private var uiState: UiState = UiState.TV_GUIDE
     private var lastBannerFocusedViewId: Int = R.id.btnBannerGuide
@@ -1480,15 +1484,44 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     private fun setupSearchInput() {
         btnVoiceSearch.setOnClickListener { launchVoiceSearch() }
-        searchEditText.setOnEditorActionListener { _, _, _ ->
-            val q = searchEditText.text?.toString()?.trim().orEmpty()
-            hideSoftKeyboard()
-            if (q.isNotEmpty()) {
+        val bindSearchField: (EditText) -> Unit = { editText ->
+            editText.setOnClickListener {
+                if (isSearchMode) showSoftKeyboard(editText)
+            }
+            editText.setOnKeyListener { _, keyCode, event ->
+                if (isSearchMode && keyCode == KeyEvent.KEYCODE_DPAD_CENTER) {
+                    if (event.action == KeyEvent.ACTION_UP) {
+                        showSoftKeyboard(editText)
+                    }
+                    return@setOnKeyListener true
+                }
+                false
+            }
+            editText.setOnEditorActionListener { _, actionId, event ->
+                val isExplicitImeAction = actionId == EditorInfo.IME_ACTION_SEARCH ||
+                    actionId == EditorInfo.IME_ACTION_DONE ||
+                    actionId == EditorInfo.IME_ACTION_GO ||
+                    actionId == EditorInfo.IME_ACTION_SEND
+                val isEnterDown = actionId == EditorInfo.IME_NULL &&
+                    event?.keyCode == KeyEvent.KEYCODE_ENTER &&
+                    event.action == KeyEvent.ACTION_DOWN
+                if (!isExplicitImeAction && !isEnterDown) {
+                    return@setOnEditorActionListener false
+                }
+                val q = editText.text?.toString()?.trim().orEmpty()
+                if (q.isEmpty()) {
+                    if (isSearchMode) showSoftKeyboard(editText)
+                    return@setOnEditorActionListener true
+                }
+                hideSoftKeyboard()
                 isSearchMode = false
                 openChannelList(FilterMode.Search(q), "Search: $q", fromLang = false)
+                true
             }
-            true
         }
+        bindSearchField(searchEditText)
+        bindSearchField(portraitSearchEditText)
+
         val searchWatcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -1506,7 +1539,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     excludedLanguages = settings.excludedLanguages,
                     favourites = settings.favourites,
                     recentNames = settings.recentlyViewed,
-                    hiddenCategories = settings.hiddenCategories
+                    hiddenCategories = settings.hiddenCategories,
+                    sortByLanguage = settings.sortByLanguage,
+                    preferredLanguages = settings.preferredLanguages
                 )
                 searchPreviewResults = results
                 val searchItems = results.take(40).map { ch ->
@@ -1517,15 +1552,6 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         }
         searchEditText.addTextChangedListener(searchWatcher)
         portraitSearchEditText.addTextChangedListener(searchWatcher)
-        portraitSearchEditText.setOnEditorActionListener { _, _, _ ->
-            val q = portraitSearchEditText.text?.toString()?.trim().orEmpty()
-            hideSoftKeyboard()
-            if (q.isNotEmpty()) {
-                isSearchMode = false
-                openChannelList(FilterMode.Search(q), "Search: $q", fromLang = false)
-            }
-            true
-        }
     }
 
     private fun launchVoiceSearch() {
@@ -1569,7 +1595,35 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         }
     }
 
+    private fun showSoftKeyboard(target: EditText) {
+        if (isFinishing || isDestroyed) return
+        pendingShowKeyboardRunnable?.let { mainHandler.removeCallbacks(it) }
+        val triggerIme = Runnable {
+            if (isFinishing || isDestroyed || !isSearchMode ||
+                !target.isAttachedToWindow || target.visibility != View.VISIBLE
+            ) {
+                return@Runnable
+            }
+            if (!target.hasFocus()) {
+                target.requestFocus()
+            }
+            target.setSelection(target.text?.length ?: 0)
+            WindowCompat.getInsetsController(window, target).show(WindowInsetsCompat.Type.ime())
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT)
+        }
+        pendingShowKeyboardRunnable = triggerIme
+        target.requestFocus()
+        // Wait until layout & focus settle after the search bar becomes VISIBLE,
+        // with a short retry for Android TV IMEs that drop the first showSoftInput during focus handoff.
+        target.post(triggerIme)
+        mainHandler.postDelayed(triggerIme, 150L)
+    }
+
     private fun hideSoftKeyboard() {
+        pendingShowKeyboardRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingShowKeyboardRunnable = null
+        WindowCompat.getInsetsController(window, searchEditText).hide(WindowInsetsCompat.Type.ime())
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.hideSoftInputFromWindow(searchEditText.windowToken, 0)
         imm?.hideSoftInputFromWindow(portraitSearchEditText.windowToken, 0)
@@ -2200,7 +2254,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             excludedLanguages = settings.excludedLanguages,
             favourites = settings.favourites,
             recentNames = settings.recentlyViewed,
-            hiddenCategories = settings.hiddenCategories
+            hiddenCategories = settings.hiddenCategories,
+            sortByLanguage = settings.sortByLanguage,
+            preferredLanguages = settings.preferredLanguages
         )
         if (filtered.isEmpty() && allChannels.isNotEmpty() && activeFilterMode !is FilterMode.All) {
             activeFilterMode = FilterMode.All
@@ -2211,7 +2267,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 excludedLanguages = settings.excludedLanguages,
                 favourites = settings.favourites,
                 recentNames = settings.recentlyViewed,
-                hiddenCategories = settings.hiddenCategories
+                hiddenCategories = settings.hiddenCategories,
+                sortByLanguage = settings.sortByLanguage,
+                preferredLanguages = settings.preferredLanguages
             )
         }
         activeZapList = filtered
@@ -2319,7 +2377,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             allChannels,
             category,
             settings.excludedLanguages,
-            hiddenCategories = settings.hiddenCategories
+            hiddenCategories = settings.hiddenCategories,
+            preferredLanguages = settings.preferredLanguages
         )
         val items = ArrayList<MenuItem>(langs.size + 1)
         items.add(MenuItem("lang:All", "All Languages", R.drawable.ic_all))
@@ -2353,10 +2412,10 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 menuAdapter.submitList(emptyList())
                 if (isPhonePortrait()) {
                     portraitSearchEditText.setText("")
-                    portraitSearchEditText.requestFocus()
+                    showSoftKeyboard(portraitSearchEditText)
                 } else {
                     searchEditText.setText("")
-                    searchEditText.requestFocus()
+                    showSoftKeyboard(searchEditText)
                 }
             }
             item.id.startsWith("search_ch:") -> {
@@ -2419,7 +2478,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             excludedLanguages = settings.excludedLanguages,
             favourites = settings.favourites,
             recentNames = settings.recentlyViewed,
-            hiddenCategories = settings.hiddenCategories
+            hiddenCategories = settings.hiddenCategories,
+            sortByLanguage = settings.sortByLanguage,
+            preferredLanguages = settings.preferredLanguages
         )
         if (list.isEmpty()) {
             showToast("No channels in $label")
@@ -2458,13 +2519,16 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     private fun onFiltersUpdated() {
         if (uiState == UiState.TV_GUIDE) renderTvGuideMenu()
+        else if (uiState == UiState.LANGUAGE_PICKER) selectedCategory?.let { renderLanguageMenu(it) }
         activeZapList = repository.filterChannels(
             channels = allChannels,
             filterMode = activeFilterMode,
             excludedLanguages = settings.excludedLanguages,
             favourites = settings.favourites,
             recentNames = settings.recentlyViewed,
-            hiddenCategories = settings.hiddenCategories
+            hiddenCategories = settings.hiddenCategories,
+            sortByLanguage = settings.sortByLanguage,
+            preferredLanguages = settings.preferredLanguages
         )
     }
 
