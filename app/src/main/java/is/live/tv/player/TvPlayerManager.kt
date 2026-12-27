@@ -791,14 +791,19 @@ class TvPlayerManager(
         val liveOffset = player.currentLiveOffset.takeIf { it != C.TIME_UNSET && it >= 0L } ?: -1L
         val bwEstimate = bandwidthMeter?.bitrateEstimate?.takeIf { it > 0L } ?: 0L
 
-        val streamType = when {
-            cand == null -> ""
-            cand.isDash -> "DASH"
-            cand.url.contains(".m3u8", ignoreCase = true) -> "HLS"
-            cand.url.contains(".mpd", ignoreCase = true) -> "DASH"
-            else -> "Stream"
+        val streamType = when (cand) {
+            null -> ""
+            is PlaybackCandidate.DirectDashClearKey,
+            is PlaybackCandidate.DirectDashWidevine -> "DASH"
+            is PlaybackCandidate.DirectHls,
+            is PlaybackCandidate.BridgeProxyHls -> "HLS"
+            else -> when {
+                cand.url.contains(".m3u8", ignoreCase = true) -> "HLS"
+                cand.url.contains(".mpd", ignoreCase = true) -> "DASH"
+                else -> "Stream"
+            }
         }
-        val isDrm = cand != null && (cand.licenseUrl.isNotBlank() || cand.drmKeys.isNotEmpty() || cand.key.isNotBlank())
+        val isDrm = cand is PlaybackCandidate.DirectDashClearKey || cand is PlaybackCandidate.DirectDashWidevine
         val stateLabel = when (player.playbackState) {
             Player.STATE_BUFFERING -> "Buffering"
             Player.STATE_READY -> if (player.isPlaying) "Playing" else "Paused"
