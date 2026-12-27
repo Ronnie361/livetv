@@ -2352,6 +2352,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 "search" -> MenuItem(key, "Search", R.drawable.ic_search)
                 "fav" -> MenuItem(key, "My Favourites", R.drawable.ic_heart)
                 "hd" -> MenuItem(key, "HD Channels", R.drawable.ic_hd)
+                "languages" -> MenuItem(key, "Languages", R.drawable.ic_language)
                 "settings" -> MenuItem(key, "Settings", R.drawable.ic_settings)
                 else -> {
                     val cat = key.removePrefix("cat:")
@@ -2362,30 +2363,66 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         menuAdapter.submitList(items)
     }
 
-    private fun renderLanguageMenu(category: String) {
+    private fun formatLanguageDisplayLabel(lang: String): String = when (lang) {
+        "Hindi" -> "Hindi · हिन्दी"
+        "Tamil" -> "Tamil · தமிழ்"
+        "Telugu" -> "Telugu · తెలుగు"
+        "Bengali" -> "Bengali · বাংলা"
+        "Malayalam" -> "Malayalam · മലയാളം"
+        "Kannada" -> "Kannada · ಕನ್ನಡ"
+        "Marathi" -> "Marathi · मराठी"
+        "Gujarati" -> "Gujarati · ગુજરાતી"
+        "Punjabi" -> "Punjabi · ਪੰਜਾਬੀ"
+        "Odia" -> "Odia · ଓଡ଼ିଆ"
+        "Bhojpuri" -> "Bhojpuri · भोजपुरी"
+        "Assamese" -> "Assamese · অসমীয়া"
+        "Urdu" -> "Urdu · اردو"
+        else -> lang
+    }
+
+    private fun renderLanguageMenu(category: String?) {
         isSearchMode = false
         selectedCategory = category
         menuBackIcon.visibility = View.VISIBLE
-        menuHeaderTitle.text = category
         menuSubtitle.visibility = View.VISIBLE
         searchBarContainer.visibility = View.GONE
         portraitBackIcon.visibility = View.VISIBLE
-        portraitHeaderTitle.text = "$category · Language"
         portraitSearchContainer.visibility = View.GONE
 
-        val langs = repository.buildLanguagesForCategory(
-            allChannels,
-            category,
-            settings.excludedLanguages,
-            hiddenCategories = settings.hiddenCategories,
-            preferredLanguages = settings.preferredLanguages
-        )
-        val items = ArrayList<MenuItem>(langs.size + 1)
-        items.add(MenuItem("lang:All", "All Languages", R.drawable.ic_all))
-        for (lang in langs) {
-            items.add(MenuItem("lang:$lang", lang, R.drawable.ic_category))
+        if (category == null) {
+            menuHeaderTitle.text = "Languages"
+            menuSubtitle.text = "Select Regional Language"
+            portraitHeaderTitle.text = "Languages"
+            val langsWithCounts = repository.buildAllLanguagesWithCounts(
+                allChannels,
+                settings.excludedLanguages,
+                preferredLanguages = settings.preferredLanguages
+            )
+            val totalVisible = allChannels.count { ch -> ch.languages.any { it !in settings.excludedLanguages } }
+            val items = ArrayList<MenuItem>(langsWithCounts.size + 1)
+            items.add(MenuItem("lang:All", "All Languages", R.drawable.ic_all, if (totalVisible > 0) "$totalVisible" else ""))
+            for ((lang, count) in langsWithCounts) {
+                items.add(MenuItem("lang:$lang", formatLanguageDisplayLabel(lang), R.drawable.ic_language, "$count"))
+            }
+            menuAdapter.submitList(items)
+        } else {
+            menuHeaderTitle.text = category
+            menuSubtitle.text = "Select Language"
+            portraitHeaderTitle.text = "$category · Language"
+            val langs = repository.buildLanguagesForCategory(
+                allChannels,
+                category,
+                settings.excludedLanguages,
+                hiddenCategories = settings.hiddenCategories,
+                preferredLanguages = settings.preferredLanguages
+            )
+            val items = ArrayList<MenuItem>(langs.size + 1)
+            items.add(MenuItem("lang:All", "All Languages", R.drawable.ic_all))
+            for (lang in langs) {
+                items.add(MenuItem("lang:$lang", formatLanguageDisplayLabel(lang), R.drawable.ic_language))
+            }
+            menuAdapter.submitList(items)
         }
-        menuAdapter.submitList(items)
     }
 
     private fun scrollMenuToTopAndFocusFirst() {
@@ -2404,6 +2441,10 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             item.id == "all" -> openChannelList(FilterMode.All, "All Channels", fromLang = false)
             item.id == "fav" -> openChannelList(FilterMode.Favourites, "My Favourites", fromLang = false)
             item.id == "hd" -> openChannelList(FilterMode.HdChannels, "HD Channels", fromLang = false)
+            item.id == "languages" -> {
+                selectedCategory = null
+                setUiState(UiState.LANGUAGE_PICKER)
+            }
             item.id == "search" -> {
                 isSearchMode = true
                 mainHandler.removeCallbacks(hideTvGuideRunnable)
@@ -2457,10 +2498,16 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             }
             item.id.startsWith("lang:") -> {
                 val lang = item.id.removePrefix("lang:")
-                val cat = selectedCategory ?: return
-                val mode = FilterMode.Category(cat, if (lang == "All") null else lang)
-                val label = if (lang == "All") cat else "$cat • $lang"
-                openChannelList(mode, label, fromLang = true)
+                val cat = selectedCategory
+                if (cat == null) {
+                    val mode = if (lang == "All") FilterMode.All else FilterMode.Language(lang)
+                    val label = if (lang == "All") "All Languages" else formatLanguageDisplayLabel(lang)
+                    openChannelList(mode, label, fromLang = true)
+                } else {
+                    val mode = FilterMode.Category(cat, if (lang == "All") null else lang)
+                    val label = if (lang == "All") cat else "$cat • $lang"
+                    openChannelList(mode, label, fromLang = true)
+                }
             }
         }
     }
@@ -2519,7 +2566,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     private fun onFiltersUpdated() {
         if (uiState == UiState.TV_GUIDE) renderTvGuideMenu()
-        else if (uiState == UiState.LANGUAGE_PICKER) selectedCategory?.let { renderLanguageMenu(it) }
+        else if (uiState == UiState.LANGUAGE_PICKER) renderLanguageMenu(selectedCategory)
         activeZapList = repository.filterChannels(
             channels = allChannels,
             filterMode = activeFilterMode,
@@ -3105,7 +3152,11 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             out.add(explicit)
         }
         val mode = activeFilterMode
-        val catLang = if (mode is FilterMode.Category) mode.language?.trim() else null
+        val catLang = when (mode) {
+            is FilterMode.Category -> mode.language?.trim()
+            is FilterMode.Language -> mode.language.trim()
+            else -> null
+        }
         if (!catLang.isNullOrEmpty() && out.none { it.equals(catLang, ignoreCase = true) }) {
             out.add(catLang)
         }
@@ -3464,7 +3515,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 }
             }
             UiState.LANGUAGE_PICKER -> {
-                selectedCategory?.let { renderLanguageMenu(it) }
+                renderLanguageMenu(selectedCategory)
                 if (isPhonePortrait()) {
                     portraitRecyclerView.adapter = menuAdapter
                     portraitRecyclerView.scrollToPosition(0)
@@ -3801,7 +3852,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             UiState.TRACK_PICKER -> setUiState(UiState.BANNER)
             UiState.BANNER -> setUiState(UiState.FULLSCREEN)
             UiState.CHANNEL_LIST -> {
-                if (cameFromLanguagePicker && selectedCategory != null) {
+                if (cameFromLanguagePicker) {
                     setUiState(UiState.LANGUAGE_PICKER)
                 } else {
                     setUiState(UiState.TV_GUIDE)

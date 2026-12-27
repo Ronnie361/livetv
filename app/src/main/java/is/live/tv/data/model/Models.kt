@@ -174,6 +174,7 @@ sealed class FilterMode {
     data object RecentlyViewed : FilterMode()
     data object Favourites : FilterMode()
     data object HdChannels : FilterMode()
+    data class Language(val language: String) : FilterMode()
     data class Category(val category: String, val language: String?) : FilterMode()
     data class Search(val query: String) : FilterMode()
 }

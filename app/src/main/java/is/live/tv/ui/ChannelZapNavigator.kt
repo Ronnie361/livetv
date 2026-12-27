@@ -21,12 +21,13 @@ object ChannelZapNavigator {
         return allChannels.filter { ch -> ch.languages.any { it !in excludedLanguages } }
     }
 
-    fun buildTvGuideIds(categories: List<String>): List<String> = buildList(categories.size + 6) {
+    fun buildTvGuideIds(categories: List<String>): List<String> = buildList(categories.size + 7) {
         add("recent")
         add("all")
         add("search")
         add("fav")
         add("hd")
+        add("languages")
         for (cat in categories) add("cat:$cat")
         add("settings")
     }

@@ -365,6 +365,37 @@ class CatalogRepository(
         return ordered
     }
 
+    fun buildAllLanguagesWithCounts(
+        channels: List<Channel>,
+        excludedLanguages: Set<String>,
+        preferredLanguages: List<String> = emptyList()
+    ): List<Pair<String, Int>> {
+        val counts = LinkedHashMap<String, Int>()
+        for (ch in channels) {
+            for (lang in ch.languages) {
+                if (lang !in excludedLanguages) {
+                    counts[lang] = (counts[lang] ?: 0) + 1
+                }
+            }
+        }
+        val preferredRank = buildPreferredLanguageRank(preferredLanguages)
+        return counts.entries
+            .sortedWith(
+                compareBy<Map.Entry<String, Int>> { preferredRank[it.key.lowercase()] ?: Int.MAX_VALUE }
+                    .thenBy { it.key == "Others" }
+                    .thenBy {
+                        when (it.key) {
+                            "Hindi" -> 0
+                            "English" -> 1
+                            else -> 2
+                        }
+                    }
+                    .thenByDescending { it.value }
+                    .thenBy { it.key }
+            )
+            .map { it.key to it.value }
+    }
+
     fun buildLanguagesForCategory(
         channels: List<Channel>,
         category: String,
@@ -421,6 +452,16 @@ class CatalogRepository(
                 recentNames.mapNotNull { key ->
                     val ch = byKey[key]
                     if (ch != null && hasVisibleLanguage(ch, excludedLanguages)) ch else null
+                }
+            }
+            is FilterMode.Language -> {
+                val lang = filterMode.language
+                if (lang.isBlank() || lang.equals("All", ignoreCase = true)) {
+                    channels.filter { hasVisibleLanguage(it, excludedLanguages) }
+                } else {
+                    channels.filter { ch ->
+                        lang !in excludedLanguages && ch.languages.any { it.equals(lang, ignoreCase = true) }
+                    }
                 }
             }
             is FilterMode.Category -> {

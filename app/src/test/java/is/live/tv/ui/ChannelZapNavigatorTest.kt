@@ -47,7 +47,7 @@ class ChannelZapNavigatorTest {
     @Test
     fun buildTvGuideKeys_includes_settings_even_when_catalog_is_empty() {
         val keys = ChannelZapNavigator.buildTvGuideIds(categories = emptyList())
-        assertEquals(listOf("recent", "all", "search", "fav", "hd", "settings"), keys)
+        assertEquals(listOf("recent", "all", "search", "fav", "hd", "languages", "settings"), keys)
     }
 
     @Test

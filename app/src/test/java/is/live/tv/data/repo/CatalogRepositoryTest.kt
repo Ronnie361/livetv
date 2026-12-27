@@ -522,5 +522,25 @@ class CatalogRepositoryTest {
         assertEquals("Tamil", langs[0])
         assertEquals("Bengali", langs[1])
         assertEquals("Others", langs.last())
+
+        // Global regional language filter works across all categories
+        val tamilChannels = repo.filterChannels(
+            channels = channels,
+            filterMode = FilterMode.Language("Tamil"),
+            excludedLanguages = emptySet(),
+            favourites = emptySet(),
+            recentNames = emptyList()
+        )
+        assertEquals(listOf("Sun TV", "Discovery", "Vijay TV"), tamilChannels.map { it.name })
+
+        // Global language list includes counts and pins preferred languages first
+        val allLangs = repo.buildAllLanguagesWithCounts(
+            channels = channels,
+            excludedLanguages = emptySet(),
+            preferredLanguages = listOf("Bengali", "Tamil")
+        )
+        assertEquals("Bengali" to 1, allLangs[0])
+        assertEquals("Tamil" to 3, allLangs[1])
+        assertEquals("Others" to 1, allLangs.last())
     }
 }
