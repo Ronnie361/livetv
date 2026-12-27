@@ -376,7 +376,7 @@
                 android:focusableInTouchMode="true"
                 android:fontFamily="@font/google_sans"
                 android:hint="Search channels..."
-                android:imeOptions="actionSearch|flagNoExtractUi"
+                android:imeOptions="actionSearch"
                 android:inputType="text"
                 android:maxLines="1"
                 android:paddingStart="14dp"

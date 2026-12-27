@@ -1564,16 +1564,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         btnVoiceSearch.setOnClickListener { launchVoiceSearch() }
         val bindSearchField: (EditText) -> Unit = { editText ->
             editText.setOnClickListener {
-                if (isSearchMode) showSoftKeyboard(editText)
-            }
-            editText.setOnKeyListener { _, keyCode, event ->
-                if (isSearchMode && keyCode == KeyEvent.KEYCODE_DPAD_CENTER) {
-                    if (event.action == KeyEvent.ACTION_UP) {
-                        showSoftKeyboard(editText)
-                    }
-                    return@setOnKeyListener true
-                }
-                false
+                if (isSearchMode) showSoftKeyboard(editText, force = true)
             }
             editText.setOnEditorActionListener { _, actionId, event ->
                 val isExplicitImeAction = actionId == EditorInfo.IME_ACTION_SEARCH ||
@@ -1588,7 +1579,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 }
                 val q = editText.text?.toString()?.trim().orEmpty()
                 if (q.isEmpty()) {
-                    if (isSearchMode) showSoftKeyboard(editText)
+                    if (isSearchMode) showSoftKeyboard(editText, force = true)
                     return@setOnEditorActionListener true
                 }
                 hideSoftKeyboard()
@@ -1673,7 +1664,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         }
     }
 
-    private fun showSoftKeyboard(target: EditText) {
+    private fun showSoftKeyboard(target: EditText, force: Boolean = true) {
         if (isFinishing || isDestroyed) return
         pendingShowKeyboardRunnable?.let { mainHandler.removeCallbacks(it) }
         val triggerIme = Runnable {
@@ -1682,20 +1673,34 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             ) {
                 return@Runnable
             }
+            target.isFocusable = true
+            target.isFocusableInTouchMode = true
+            target.requestFocusFromTouch()
             if (!target.hasFocus()) {
                 target.requestFocus()
             }
             target.setSelection(target.text?.length ?: 0)
-            WindowCompat.getInsetsController(window, target).show(WindowInsetsCompat.Type.ime())
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT)
+            if (imm != null) {
+                if (!imm.isActive(target)) {
+                    imm.restartInput(target)
+                }
+                @Suppress("DEPRECATION")
+                val flags = if (force) InputMethodManager.SHOW_FORCED else InputMethodManager.SHOW_IMPLICIT
+                val shown = imm.showSoftInput(target, flags)
+                if (!shown) {
+                    @Suppress("DEPRECATION")
+                    imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
+                }
+            }
+            WindowCompat.getInsetsController(window, target).show(WindowInsetsCompat.Type.ime())
         }
         pendingShowKeyboardRunnable = triggerIme
-        target.requestFocus()
+        target.requestFocusFromTouch()
         // Wait until layout & focus settle after the search bar becomes VISIBLE,
         // with a short retry for Android TV IMEs that drop the first showSoftInput during focus handoff.
         target.post(triggerIme)
-        mainHandler.postDelayed(triggerIme, 150L)
+        mainHandler.postDelayed(triggerIme, 200L)
     }
 
     private fun hideSoftKeyboard() {
@@ -3919,23 +3924,23 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 }
             }
         }
-        if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
-            (keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE && !playerManager.isPaused()) ||
-            (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY && playerManager.isPaused())
-        ) {
+        if (keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE) {
             togglePauseFromRemote()
             return true
         }
-        if (keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY) {
-            lastBannerFocusedViewId = R.id.btnBannerGuide
-            setUiState(UiState.BANNER)
+        if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+            if (playerManager.isPaused()) {
+                togglePauseFromRemote()
+            } else {
+                setUiState(if (uiState == UiState.TV_GUIDE) UiState.FULLSCREEN else UiState.TV_GUIDE)
+            }
             return true
         }
 
         if (uiState == UiState.FULLSCREEN) {
             when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
-                    togglePauseFromRemote()
+                    setUiState(UiState.TV_GUIDE)
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,

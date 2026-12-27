@@ -72,21 +72,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          NOTES=$(cat <<'EOF'
-          ### What's New in v1.1
-          - **TV Remote Search Keyboard Fix**: Reliably opens the on-screen keyboard when selecting Search or pressing OK on the search box with a TV remote.
-          - **Regional Languages Picker & Preferred-Language Sorting**:
-            - Added top-level **TV Guide → Languages** picker with native scripts and channel counts to browse any regional language directly.
-            - Added **Settings → Display & Interface → Sort Channels by Language** and **Preferred Languages** (pin and reorder your preferred languages at the top).
-          - **Live Stream Stats HUD**: Added a **Stream Stats** toggle button in the player banner showing live resolution, FPS, codec, video/audio bitrate, bandwidth estimate, buffer health, live-edge latency, and dropped frames.
-          - **Phone & Tablet Orientation & Layout**: Unlocked natural portrait/landscape rotation on phones and tablets with responsive scaling for landscape phones and tablets.
-          - **Consistent Release Signing**: Signed with a persistent release keystore so all future releases (`v1.2`, `v1.3`, ...) can be installed directly over `v1.1` without uninstalling the app. *(If you previously installed a debug build or upstream APK, uninstall it once before installing `v1.1`.)*
-          EOF
-          )
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_PATH" --clobber
           else
             gh release create "$TAG" "$APK_PATH" \
               --title "LiveTV ${TAG}" \
-              --notes "$NOTES"
+              --generate-notes
           fi
