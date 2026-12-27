@@ -2,15 +2,11 @@ name: Linux Package (CachyOS / Arch)
 
 on:
   push:
+    branches:
+      - "**"
     tags:
       - "v*"
-    paths:
-      - "linux/**"
-      - ".github/workflows/linux-package.yml"
   pull_request:
-    paths:
-      - "linux/**"
-      - ".github/workflows/linux-package.yml"
   workflow_dispatch:
 
 permissions:
