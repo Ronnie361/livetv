@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=LiveTV
+GenericName=Live TV Player
+Comment=Watch live TV channels with regional language filtering, preferred-language sorting, and hardware-accelerated mpv playback
+Exec=livetv-linux
+Icon=livetv
+Terminal=false
+Categories=AudioVideo;Video;TV;Player;
+Keywords=tv;iptv;live;stream;mpv;channels;
+StartupWMClass=livetv

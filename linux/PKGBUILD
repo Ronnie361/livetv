@@ -1,0 +1,36 @@
+# Maintainer: Ronnie361 <https://github.com/Ronnie361/livetv>
+pkgname=livetv-linux
+pkgver=1.4.0
+pkgrel=1
+pkgdesc="Lightweight native Linux desktop Live TV player (PyQt6 + libmpv) for CachyOS / Arch Linux"
+arch=('any')
+url="https://github.com/Ronnie361/livetv"
+license=('MIT')
+depends=('python' 'python-pyqt6' 'mpv')
+optdepends=(
+    'libva-mesa-driver: VA-API hardware video decoding on AMD/Intel GPUs'
+    'intel-media-driver: VA-API hardware video decoding on modern Intel GPUs'
+    'nvidia-utils: NVDEC hardware video decoding on NVIDIA GPUs'
+)
+
+package() {
+    local _repo_root="$startdir/.."
+
+    install -d "$pkgdir/usr/lib/$pkgname"
+    cp -r "$startdir/livetv_linux" "$pkgdir/usr/lib/$pkgname/"
+
+    install -Dm644 "$_repo_root/app/src/main/assets/channel_rules.json" \
+        "$pkgdir/usr/share/$pkgname/channel_rules.json"
+    install -Dm644 "$startdir/livetv.desktop" \
+        "$pkgdir/usr/share/applications/livetv.desktop"
+    install -Dm644 "$startdir/livetv.svg" \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/livetv.svg"
+    install -Dm644 "$_repo_root/LICENSE" \
+        "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+    install -Dm755 /dev/stdin "$pkgdir/usr/bin/$pkgname" <<'EOF'
+#!/bin/sh
+export PYTHONPATH="/usr/lib/livetv-linux${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m livetv_linux "$@"
+EOF
+}
