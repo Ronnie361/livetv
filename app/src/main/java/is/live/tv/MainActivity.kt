@@ -2403,11 +2403,35 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 return
             }
         }
+        if (activeZapList.isEmpty() && allChannels.isNotEmpty() && activeFilterMode != FilterMode.All) {
+            val restoredList = repository.filterChannels(
+                channels = allChannels,
+                filterMode = activeFilterMode,
+                excludedLanguages = settings.excludedLanguages,
+                favourites = settings.favourites,
+                recentNames = settings.recentlyViewed,
+                hiddenCategories = settings.hiddenCategories,
+                sortByLanguage = settings.sortByLanguage,
+                preferredLanguages = settings.preferredLanguages
+            )
+            if (restoredList.isNotEmpty()) {
+                activeZapList = restoredList
+                channelListHeader.text = activeFilterLabel
+                portraitHeaderTitle.text = activeFilterLabel
+                channelAdapter.submit(restoredList, currentChannel?.normalizedName, settings.favourites)
+            }
+        }
         val visibleChannels = ChannelZapNavigator.visiblePool(activeZapList, allChannels, settings.excludedLanguages)
         if (autoTuneIfIdle && settings.hasCompletedSetup && currentChannel == null && visibleChannels.isNotEmpty()) {
             val lastName = settings.lastChannelNormalizedName
-            val initial = visibleChannels.firstOrNull { it.normalizedName == lastName } ?: visibleChannels.first()
+            val initial = visibleChannels.firstOrNull { it.normalizedName == lastName }
+                ?: allChannels.firstOrNull { it.normalizedName == lastName }
+                ?: visibleChannels.first()
             tuneChannel(initial, preferredLangOverride(initial))
+            startXmltvPreload()
+            if (uiState != UiState.SETTINGS && uiState != UiState.SETUP && uiState != UiState.DONATE) {
+                setUiState(UiState.BANNER)
+            }
         }
         val deferred = pendingOpenRequest
         if (deferred != null && allChannels.isNotEmpty() &&
