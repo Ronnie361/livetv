@@ -449,10 +449,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             activeFilterLabel = savedSection.label
             cameFromLanguagePicker = savedSection.fromLang
             selectedCategory = savedSection.selectedCategory
-            pendingOpenRequest = Triple(savedSection.mode, savedSection.label, savedSection.fromLang)
         }
 
-        setUiState(if (settings.hasCompletedSetup) UiState.TV_GUIDE else UiState.SETUP)
+        setUiState(if (settings.hasCompletedSetup) UiState.BANNER else UiState.SETUP)
         applyResponsiveLayout()
         updateVideoSurfaceAndBlur()
         loadCatalogsOnStartup()
